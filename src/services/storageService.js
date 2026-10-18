@@ -8,6 +8,8 @@ const {
   CompleteMultipartUploadCommand,
   AbortMultipartUploadCommand,
   HeadObjectCommand,
+  DeleteObjectCommand,
+  PutBucketLifecycleConfigurationCommand,
 } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const config = require('../config/env');
@@ -41,13 +43,23 @@ async function createMultipartUpload({ key, contentType }) {
   return res.UploadId;
 }
 
-/** A time-limited URL the browser PUTs one part to. The bytes never pass through this server. */
-function presignUploadPart({ key, uploadId, partNumber, expiresInSeconds }) {
-  return getSignedUrl(
-    client,
-    new UploadPartCommand({ Bucket, Key: key, UploadId: uploadId, PartNumber: partNumber }),
-    { expiresIn: expiresInSeconds }
-  );
+/**
+ * A time-limited URL the browser PUTs ONE part to. The bytes never pass through this server.
+ *
+ * `contentLength` is mandatory and is signed into the URL (SignedHeaders = content-length;host), so storage
+ * rejects a PUT whose body is a different size: a URL for a 8 MiB part cannot be used to store 5 GB.
+ * Optionally the part's SHA-256 is signed too, so storage also rejects altered bytes.
+ */
+function presignUploadPart({ key, uploadId, partNumber, contentLength, sha256Hex, expiresInSeconds }) {
+  if (!Number.isSafeInteger(contentLength) || contentLength <= 0) {
+    throw new RangeError('A signed part URL needs a positive contentLength (refusing to create an unbounded URL)');
+  }
+  const input = { Bucket, Key: key, UploadId: uploadId, PartNumber: partNumber, ContentLength: contentLength };
+  if (sha256Hex) input.ChecksumSHA256 = Buffer.from(sha256Hex, 'hex').toString('base64');
+  return getSignedUrl(client, new UploadPartCommand(input), {
+    expiresIn: expiresInSeconds,
+    signableHeaders: new Set(['content-length']),
+  });
 }
 
 /** Every part the storage service has durably stored for this upload (paginates, 1000 per page). */
@@ -65,7 +77,7 @@ async function listAllParts({ key, uploadId }) {
       })
     );
     for (const p of res.Parts ?? []) {
-      parts.push({ partNumber: p.PartNumber, size: Number(p.Size), etag: p.ETag });
+      parts.push({ partNumber: p.PartNumber, size: Number(p.Size), etag: p.ETag, checksumSha256: p.ChecksumSHA256 ?? null });
     }
     if (!res.IsTruncated || !res.NextPartNumberMarker) break;
     marker = res.NextPartNumberMarker;
@@ -105,7 +117,21 @@ async function headObject(key) {
   }
 }
 
+/** Idempotent: deleting a key that does not exist succeeds (S3 semantics). */
+async function deleteObject(key) {
+  await client.send(new DeleteObjectCommand({ Bucket, Key: key }));
+}
+
+/** Replaces the bucket's lifecycle rules (needs an R2 token with bucket-settings/admin permission). */
+async function putLifecycleRules(rules) {
+  await client.send(
+    new PutBucketLifecycleConfigurationCommand({ Bucket, LifecycleConfiguration: { Rules: rules } })
+  );
+}
+
 module.exports = {
+  deleteObject,
+  putLifecycleRules,
   createMultipartUpload,
   presignUploadPart,
   listAllParts,

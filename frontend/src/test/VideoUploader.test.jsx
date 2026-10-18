@@ -6,21 +6,34 @@ import { ApiError } from '../api/httpClient.js';
 import VideoUploader from '../components/VideoUploader.jsx';
 import App from '../App.jsx';
 import { AuthProvider } from '../context/AuthContext.jsx';
+import { sha256Hex } from '../upload/sha256.js';
 
 // ---- tiny fake of backend + storage (size 45, 10-byte parts => 5 parts) ----
+const video = (name = 'talk.mp4') => new File([new Uint8Array(45)], name, { type: 'video/mp4', lastModified: 1 });
+const partBlob = (n) => video().slice((n - 1) * 10, Math.min(n * 10, 45));
+
 function createWorld({ stored = [] } = {}) {
   const world = {
-    stored: new Set(stored), puts: [], aborts: 0, failPart: null, gate: null,
-    api: null, putPart: null,
+    stored: new Set(stored), hashes: new Map(), puts: [], aborts: 0, failures: {}, gate: null, api: null, putPart: null,
   };
   world.api = {
-    initiate: async () => ({
-      upload: { id: 'up-1', status: 'uploading', sizeBytes: 45, partSizeBytes: 10, totalParts: 5, completedParts: [...world.stored] },
-    }),
-    signParts: async (id, parts) => ({
-      parts: parts.map((n) => ({ partNumber: n, url: `https://s.test/${n}` })),
-      expiresAt: new Date(Date.now() + 900_000).toISOString(),
-    }),
+    initiate: async () => {
+      const completedParts = [...world.stored];
+      for (const n of completedParts) if (!world.hashes.has(n)) world.hashes.set(n, await sha256Hex(partBlob(n)));
+      return {
+        upload: {
+          id: 'up-1', status: 'uploading', sizeBytes: 45, partSizeBytes: 10, totalParts: 5, completedParts,
+          partHashes: Object.fromEntries(completedParts.map((n) => [n, world.hashes.get(n)])),
+        },
+      };
+    },
+    signParts: async (id, parts) => {
+      for (const p of parts) world.hashes.set(p.partNumber, p.sha256);
+      return {
+        parts: parts.map((p) => ({ partNumber: p.partNumber, url: `https://s.test/${p.partNumber}` })),
+        expiresAt: new Date(Date.now() + 900_000).toISOString(),
+      };
+    },
     complete: async () => {
       const missing = [1, 2, 3, 4, 5].filter((n) => !world.stored.has(n));
       if (missing.length) throw new ApiError(409, 'incomplete', { reason: 'incomplete', missingParts: missing });
@@ -32,7 +45,8 @@ function createWorld({ stored = [] } = {}) {
     const n = Number(url.split('/').pop());
     if (world.gate) await world.gate(n, signal);
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    if (world.failPart === n) throw Object.assign(new Error('Network error'), { name: 'PartUploadError' });
+    const failure = world.failures[n]?.shift();
+    if (failure) throw failure;
     onProgress?.(blob.size);
     world.puts.push(n);
     world.stored.add(n);
@@ -42,9 +56,8 @@ function createWorld({ stored = [] } = {}) {
 
 const opts = (world, extra = {}) => ({
   api: world.api, putPart: world.putPart, sleep: async () => {}, waitForOnline: async () => {},
-  random: () => 1, baseDelayMs: 1, maxAttempts: 2, concurrency: 1, ...extra,
+  random: () => 1, baseDelayMs: 1, maxAttempts: 2, concurrency: 1, probeStorage: async () => false, ...extra,
 });
-const video = (name = 'talk.mp4') => new File([new Uint8Array(45)], name, { type: 'video/mp4', lastModified: 1 });
 const pick = (file) => userEvent.upload(screen.getByLabelText('Video file'), file);
 
 afterEach(() => vi.unstubAllGlobals());
@@ -74,25 +87,58 @@ describe('VideoUploader', () => {
     expect(initiate).not.toHaveBeenCalled();
   });
 
-  it('shows a clear error when the connection keeps failing, and Resume upload continues from the checkpoint', async () => {
+  it('shows a clear error when storage permanently rejects a part, and Resume upload continues from the checkpoint', async () => {
     const world = createWorld();
-    world.failPart = 3;
+    world.failures[3] = [Object.assign(new Error('HTTP 400'), { name: 'PartUploadError', status: 400, sentBytes: 0 })];
     render(<VideoUploader uploaderOptions={opts(world)} />);
     await pick(video());
 
     expect(await screen.findByText('Upload stopped')).toBeInTheDocument();
-    expect(screen.getByRole('alert')).toHaveTextContent(/Part 3 could not be uploaded/);
+    expect(screen.getByRole('alert')).toHaveTextContent(/Storage rejected part 3/);
     expect(world.puts).toEqual([1, 2]);
 
-    world.failPart = null; // network is back
     await userEvent.click(screen.getByRole('button', { name: 'Resume upload' }));
     expect(await screen.findByText(/Upload complete/)).toBeInTheDocument();
     expect(world.puts).toEqual([1, 2, 3, 4, 5]); // parts 1 and 2 were NOT sent a second time
   });
 
+  it('a lost connection does NOT stop the upload: it says so, keeps retrying, and finishes by itself', async () => {
+    const world = createWorld();
+    const drop = () => Object.assign(new Error('Network error'), { name: 'PartUploadError', sentBytes: 500 });
+    world.failures[2] = [drop(), drop(), drop(), drop(), drop(), drop(), drop(), drop()]; // far more than the old 6-attempt limit
+    let release;
+    const hold = new Promise((r) => { release = r; });
+    let sleeps = 0;
+    const sleep = async () => { if (++sleeps === 2) await hold; }; // the outage lasts until the test releases it
+    render(<VideoUploader uploaderOptions={opts(world, { sleep })} />);
+    await pick(video());
+
+    expect(await screen.findByText(/Connection lost\. Reconnecting automatically/)).toBeInTheDocument();
+    expect(screen.getByText(/Your progress is saved/, { selector: '.uploader-notice' })).toBeInTheDocument();
+    expect(screen.queryByText('Upload stopped')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeInTheDocument();
+
+    release();
+    expect(await screen.findByText(/Upload complete/)).toBeInTheDocument(); // no click needed
+    expect(sleeps).toBe(8);
+  });
+
+  it('reports a missing storage CORS rule immediately, with the fix, instead of looping', async () => {
+    const world = createWorld();
+    world.failures[1] = Array.from({ length: 20 }, () => Object.assign(new Error('Network error'), { name: 'PartUploadError', sentBytes: 0 }));
+    render(<VideoUploader uploaderOptions={opts(world, { probeStorage: async () => true, firstContactAttempts: 3 })} />);
+    await pick(video());
+
+    expect(await screen.findByText('Upload stopped')).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(/refusing to send the video there.*CORS/);
+    expect(screen.getByRole('alert')).toHaveTextContent(/check:storage/);
+    expect(screen.getByRole('button', { name: 'Resume upload' })).toBeInTheDocument();
+    expect(world.puts).toEqual([]);
+  });
+
   it('tells the user how much was already uploaded when an earlier attempt is resumed', async () => {
     const world = createWorld({ stored: [1, 2] });
-    world.gate = () => new Promise(() => {}); // keep it uploading so the note stays visible
+    world.gate = () => new Promise(() => {}); // keep it uploading so the note stays visible (parts 1-2 verify, 3+ block)
     render(<VideoUploader uploaderOptions={opts(world)} />);
     await pick(video());
     expect(await screen.findByText(/Resuming: 20 B were already uploaded/)).toBeInTheDocument();

@@ -24,7 +24,7 @@ async function get(req, res) {
 }
 
 async function signParts(req, res) {
-  const data = await uploadService.signParts(req.user.id, req.params.id, req.body.partNumbers);
+  const data = await uploadService.signParts(req.user.id, req.params.id, req.body.parts);
   return sendSuccess(res, 200, 'Upload URLs ready', data);
 }
 

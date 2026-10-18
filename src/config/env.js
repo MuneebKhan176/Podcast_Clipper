@@ -58,7 +58,7 @@ const cloudAccountId = required('CLOUD_ACCOUNT_ID');
 const partSizeBytes =
   nodeEnv === 'test' && process.env.UPLOAD_PART_SIZE_BYTES
     ? toInt('UPLOAD_PART_SIZE_BYTES', 16 * MiB) // tiny parts are only allowed in tests
-    : toInt('UPLOAD_PART_SIZE_MB', 16) * MiB;
+    : toInt('UPLOAD_PART_SIZE_MB', 8) * MiB;
 if (partSizeBytes < 5 * MiB && nodeEnv !== 'test') {
   throw new Error('UPLOAD_PART_SIZE_MB must be at least 5 (storage services reject smaller parts)');
 }
@@ -114,6 +114,23 @@ module.exports = Object.freeze({
     urlTtlSeconds: toInt('UPLOAD_URL_TTL_SECONDS', 900),
     sessionTtlSeconds: toInt('UPLOAD_SESSION_TTL_HOURS', 48) * 3600,
     completeStaleSeconds: toInt('UPLOAD_COMPLETE_STALE_SECONDS', 120),
+    // ---- hard byte quotas (reserved atomically when an upload starts)
+    userQuotaBytes: toInt('UPLOAD_USER_QUOTA_BYTES', 50 * 1024 * MiB), // 50 GiB per user (active + retained)
+    globalQuotaBytes: toInt('UPLOAD_GLOBAL_QUOTA_BYTES', 1024 * 1024 * MiB), // 1 TiB for the whole service
+    initiatingStaleSeconds: toInt('UPLOAD_INITIATING_STALE_SECONDS', 300),
+    byteCheckIntervalSeconds: toInt('UPLOAD_BYTE_CHECK_INTERVAL_SECONDS', 300),
+    sweepIntervalSeconds: toInt('UPLOAD_SWEEP_INTERVAL_SECONDS', 300),
+    // Off by default: bind the part's SHA-256 into the signed URL so storage itself rejects altered bytes.
+    // Turn on only after `npm run check:storage` shows your storage enforces it.
+    signPartChecksum: toBool('UPLOAD_SIGN_PART_CHECKSUM', false),
+  },
+  retention: {
+    deleteBatch: toInt('SOURCE_DELETE_BATCH', 20),
+    deleteMaxBackoffSeconds: toInt('SOURCE_DELETE_MAX_BACKOFF_SECONDS', 6 * 3600),
+    deletingStaleSeconds: toInt('SOURCE_DELETING_STALE_SECONDS', 600),
+    // Lifecycle safety net (configure-lifecycle script). Must comfortably exceed your longest processing job.
+    safetyExpiryDays: toInt('SOURCE_SAFETY_EXPIRY_DAYS', 30),
+    abortIncompleteDays: toInt('UPLOAD_ABORT_INCOMPLETE_DAYS', 2),
   },
   rateLimit: {
     windowMs: rateWindowMs,

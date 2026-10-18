@@ -3,7 +3,7 @@
 const { describe, it, before, beforeEach, after, mock } = require('node:test');
 const assert = require('node:assert/strict');
 const request = require('supertest');
-const { bootstrap } = require('./helpers/helpers');
+const { bootstrap } = require('./helpers');
 
 // Real (low) limits and a real resend cooldown for this file only.
 const { app, pool, emailService, runMigrations, origin } = bootstrap({

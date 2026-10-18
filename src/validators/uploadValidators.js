@@ -58,13 +58,17 @@ const initiateSchema = z
   });
 
 const signPartsSchema = z.object({
-  partNumbers: z
-    .array(z.number({ error: 'Part numbers must be numbers' }).int().min(1, 'Part numbers start at 1'), {
-      error: 'partNumbers is required',
-    })
+  parts: z
+    .array(
+      z.object({
+        partNumber: z.number({ error: 'partNumber must be a number' }).int().min(1, 'Part numbers start at 1'),
+        sha256: z.string({ error: 'Each part needs its sha256' }).regex(/^[0-9a-f]{64}$/, 'sha256 must be 64 lowercase hex characters'),
+      }),
+      { error: 'parts is required' }
+    )
     .min(1, 'Request at least one part')
     .max(50, 'At most 50 parts per request')
-    .refine((a) => new Set(a).size === a.length, 'Part numbers must be unique'),
+    .refine((a) => new Set(a.map((p) => p.partNumber)).size === a.length, 'Part numbers must be unique'),
 });
 
 module.exports = { initiateSchema, signPartsSchema, EXTENSION_TO_MIME };

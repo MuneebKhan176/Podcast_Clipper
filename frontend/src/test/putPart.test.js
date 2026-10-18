@@ -53,12 +53,29 @@ describe('putPart', () => {
     await expect(p).rejects.toMatchObject({ name: 'PartUploadError', status: 503 });
   });
 
-  it('rejects without a status on a network error', async () => {
+  it('rejects without a status on a network error, reporting that no bytes were sent (request never started)', async () => {
     const p = putPart('u', blob, { xhrFactory: factory });
     xhr.onerror();
     const err = await p.catch((e) => e);
     expect(err).toBeInstanceOf(PartUploadError);
     expect(err.status).toBeUndefined();
+    expect(err.sentBytes).toBe(0); // the signature of a CORS block / blocked host
+    expect(err.kind).toBe('network');
+  });
+
+  it('a connection that drops MID-upload reports the bytes that did get out (a real network drop)', async () => {
+    const p = putPart('u', blob, { xhrFactory: factory });
+    xhr.progress(40);
+    xhr.onerror();
+    const err = await p.catch((e) => e);
+    expect(err.sentBytes).toBe(40);
+    expect(err.status).toBeUndefined();
+  });
+
+  it('an HTTP error is tagged as such', async () => {
+    const p = putPart('u', blob, { xhrFactory: factory });
+    xhr.respond(500);
+    expect(await p.catch((e) => e)).toMatchObject({ kind: 'http', status: 500 });
   });
 
   it('aborts and rejects when no bytes move for stallTimeoutMs (dead connection)', async () => {
@@ -69,7 +86,17 @@ describe('putPart', () => {
     vi.advanceTimersByTime(2);
     const err = await caught;
     expect(err.message).toMatch(/stalled/i);
+    expect(err.kind).toBe('stalled');
     expect(xhr.aborted).toBe(true);
+  });
+
+  it('allows a full minute of silence by default before calling an upload stalled', async () => {
+    const p = putPart('u', blob, { xhrFactory: factory });
+    const caught = p.catch((e) => e);
+    vi.advanceTimersByTime(59_000);
+    expect(xhr.aborted).toBe(false);
+    vi.advanceTimersByTime(1_500);
+    expect((await caught).kind).toBe('stalled');
   });
 
   it('does NOT time out a slow-but-moving upload (the stall timer resets on progress)', async () => {

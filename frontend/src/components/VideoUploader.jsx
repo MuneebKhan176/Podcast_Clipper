@@ -125,8 +125,10 @@ export default function VideoUploader({ onCompleted, uploaderOptions }) {
           </div>
 
           <div className="uploader-status" role="status">
-            {STATUS_TEXT[state]}
-            {state === UploadState.UPLOADING && ` — ${snap.percent}%`}
+            {state === UploadState.UPLOADING && snap.reconnecting
+              ? 'Connection lost. Reconnecting automatically; your progress is saved.'
+              : STATUS_TEXT[state]}
+            {state === UploadState.UPLOADING && !snap.reconnecting && ` — ${snap.percent}%`}
             {state === UploadState.COMPLETED && snap.upload?.publicUrl && (
               <> — <a href={snap.upload.publicUrl} target="_blank" rel="noreferrer">open file</a></>
             )}
