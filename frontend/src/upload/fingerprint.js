@@ -1,26 +1,32 @@
-// A file's identity for resuming: name + size + last-modified time. Reading 5 GB just to hash it would
-// take minutes, and the backend double-checks every part's exact size before it assembles the file.
-// The same file picked again (even after a refresh or on another day) gets the same fingerprint, which
-// is how the server finds the unfinished upload to resume.
+import { sha256Hex } from './sha256.js';
 
-function fallbackHash(text) {
-  // Deterministic non-crypto hash for insecure contexts where crypto.subtle is unavailable (plain http).
-  let out = '';
-  for (let seed = 0; seed < 8; seed++) {
-    let h = 0x811c9dc5 ^ (seed * 0x9e3779b1);
-    for (let i = 0; i < text.length; i++) {
-      h ^= text.charCodeAt(i);
-      h = Math.imul(h, 0x01000193);
-    }
-    out += (h >>> 0).toString(16).padStart(8, '0');
+// A file's identity for resuming, based on its CONTENT (not its name or modified time):
+// SHA-256 over the size plus the first and last 1 MiB plus 32 evenly spaced 64 KiB windows through the middle
+// (the whole file when it is 4 MiB or smaller). That reads 4 MiB, so it is instant even for a 5 GB video,
+// and two different videos essentially never share it. Renaming or re-saving the same video keeps the same
+// identity, so a resume still finds its upload.
+//
+// A sample cannot see an edit confined to the unsampled middle, so identity is only HALF of the protection:
+// on resume, every already-uploaded part is re-hashed and compared with the SHA-256 the server recorded when
+// that part was sent (see ChunkedUploader._verifyCheckpoint). A part that differs is simply sent again.
+
+const MiB = 1024 * 1024;
+const EDGE = 1 * MiB;
+const WINDOW = 64 * 1024;
+const WINDOWS = 32;
+
+export function samplePlan(size) {
+  if (size <= 4 * MiB) return [[0, size]];
+  const plan = [[0, EDGE], [size - EDGE, size]];
+  const span = size - 2 * EDGE;
+  for (let i = 0; i < WINDOWS; i++) {
+    const start = EDGE + Math.floor((span * (i + 0.5)) / WINDOWS) - WINDOW / 2;
+    plan.push([start, start + WINDOW]);
   }
-  return out; // 64 hex chars
+  return plan;
 }
 
-export async function computeFingerprint(file) {
-  const text = `${file.name}|${file.size}|${file.lastModified}`;
-  const subtle = globalThis.crypto?.subtle;
-  if (!subtle) return fallbackHash(text);
-  const digest = await subtle.digest('SHA-256', new TextEncoder().encode(text));
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+export async function computeFingerprint(file, { hash = sha256Hex } = {}) {
+  const pieces = [new Blob([`v2|${file.size}|`]), ...samplePlan(file.size).map(([from, to]) => file.slice(from, to))];
+  return hash(new Blob(pieces));
 }

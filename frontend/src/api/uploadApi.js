@@ -8,15 +8,20 @@ export async function initiate({ filename, size, contentType, fingerprint }, sig
   return res.data;
 }
 
-/** GET /api/uploads/:id -> upload (with completedParts while it is still uploading). */
+/** GET /api/uploads/:id -> upload (with completedParts and partHashes while it is still uploading). */
 export async function getUpload(id, signal) {
   const res = await request(`/api/uploads/${id}`, { signal });
   return res.data.upload;
 }
 
-/** POST /api/uploads/:id/parts/sign -> { parts: [{ partNumber, url }], expiresAt, expiresInSeconds } */
-export async function signParts(id, partNumbers, signal) {
-  const res = await request(`/api/uploads/${id}/parts/sign`, { method: 'POST', body: { partNumbers }, signal });
+/**
+ * POST /api/uploads/:id/parts/sign  body: { parts: [{ partNumber, sha256 }] }
+ *   -> { parts: [{ partNumber, url }], expiresAt, expiresInSeconds }
+ * Each URL only accepts a PUT of exactly that part's byte length. The sha256 of every part is recorded by the
+ * server so a later resume can prove the file on disk is still the file that was started.
+ */
+export async function signParts(id, parts, signal) {
+  const res = await request(`/api/uploads/${id}/parts/sign`, { method: 'POST', body: { parts }, signal });
   return res.data;
 }
 

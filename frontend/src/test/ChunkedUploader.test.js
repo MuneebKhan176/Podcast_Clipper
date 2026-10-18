@@ -1,49 +1,53 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../api/httpClient.js';
-import { ChunkedUploader, UploadState } from '../upload/ChunkedUploader.js';
-import { computeFingerprint } from '../upload/fingerprint.js';
+import { ChunkedUploader, UploadState, wakeableSleep } from '../upload/ChunkedUploader.js';
+import { computeFingerprint, samplePlan } from '../upload/fingerprint.js';
+import { sha256Hex, sha256HexOfBytes } from '../upload/sha256.js';
 
 // ---- A fake of the backend + cloud storage ------------------------------------------------------
-// `stored` plays the role of "parts the storage service holds": it is the resume checkpoint.
-function createWorld({ size = 45, partSize = 10, stored = [], status = 'uploading' } = {}) {
+// `stored` = parts the storage service holds (the resume checkpoint); `hashes` = the server's manifest.
+const bytesOf = (size, seed = 1) => Uint8Array.from({ length: size }, (_, i) => (i * 31 + seed) % 251);
+const makeFile = (size, seed = 1, name = 'talk.mp4') => new File([bytesOf(size, seed)], name, { type: 'video/mp4', lastModified: 1_700_000_000_000 });
+
+async function createWorld({ size = 45, partSize = 10, stored = [], status = 'uploading', previous = makeFile(size, 1) } = {}) {
   const totalParts = Math.ceil(size / partSize);
+  const partOf = (file, n) => file.slice((n - 1) * partSize, Math.min(n * partSize, size));
   const world = {
-    size, partSize, totalParts,
+    size, partSize, totalParts, status, clock: 0,
     stored: new Set(stored),
-    puts: [], // every part upload attempt that reached "storage": { n, bytes }
-    signCalls: [],
-    initiateCalls: [],
-    completeCalls: 0,
-    abortCalls: 0,
-    sleeps: [],
-    active: 0,
-    peakActive: 0,
-    putFailures: {}, // partNumber -> array of errors thrown on successive attempts
-    completeScript: [], // optional queue of errors for complete()
-    initiateFailures: [],
-    signFailures: [],
-    gate: null, // optional (n, signal) => Promise to hold a PUT open
+    hashes: new Map(), // the server-side manifest: partNumber -> sha256
+    storedHash: new Map(), // sha256 of the bytes that REALLY reached storage, per part
+    puts: [], signCalls: [], signedHashes: [], initiateCalls: [], completeCalls: 0, abortCalls: 0, sleeps: [],
+    active: 0, peakActive: 0,
+    putFailures: {}, down: false, gate: null,
+    completeScript: [], initiateFailures: [], signFailures: [], notices: [],
     expiresInMs: 900_000,
-    status,
   };
+  for (const n of stored) {
+    const h = await sha256Hex(partOf(previous, n));
+    world.hashes.set(n, h);
+    world.storedHash.set(n, h);
+  }
 
   world.api = {
     initiate: async (body) => {
       world.initiateCalls.push(body);
       if (world.initiateFailures.length) throw world.initiateFailures.shift();
+      const completedParts = [...world.stored].sort((a, b) => a - b);
       return {
         upload: {
-          id: 'up-1', status: world.status, sizeBytes: size, partSizeBytes: partSize, totalParts,
-          completedParts: [...world.stored].sort((a, b) => a - b),
+          id: 'up-1', status: world.status, sizeBytes: size, partSizeBytes: partSize, totalParts, completedParts,
+          partHashes: Object.fromEntries(completedParts.filter((n) => world.hashes.has(n)).map((n) => [n, world.hashes.get(n)])),
         },
-        resumed: world.stored.size > 0,
       };
     },
     signParts: async (id, parts) => {
-      world.signCalls.push(parts);
+      world.signCalls.push(parts.map((p) => p.partNumber));
+      world.signedHashes.push(...parts);
       if (world.signFailures.length) throw world.signFailures.shift();
+      for (const p of parts) world.hashes.set(p.partNumber, p.sha256);
       return {
-        parts: parts.map((n) => ({ partNumber: n, url: `https://storage.test/${n}` })),
+        parts: parts.map((p) => ({ partNumber: p.partNumber, url: `https://storage.test/${p.partNumber}` })),
         expiresAt: new Date(Date.now() + world.expiresInMs).toISOString(),
         expiresInSeconds: world.expiresInMs / 1000,
       };
@@ -52,7 +56,7 @@ function createWorld({ size = 45, partSize = 10, stored = [], status = 'uploadin
       world.completeCalls++;
       if (world.completeScript.length) throw world.completeScript.shift();
       const missing = [];
-      for (let n = 1; n <= totalParts; n++) if (!world.stored.has(n)) missing.push(n);
+      for (let n = 1; n <= totalParts; n++) if (!world.stored.has(n) || !world.hashes.has(n)) missing.push(n);
       if (missing.length) throw new ApiError(409, 'Upload is incomplete', { reason: 'incomplete', missingParts: missing });
       world.status = 'completed';
       return { id: 'up-1', status: 'completed', publicUrl: 'https://pub.test/video.mp4' };
@@ -67,113 +71,156 @@ function createWorld({ size = 45, partSize = 10, stored = [], status = 'uploadin
     try {
       if (world.gate) await world.gate(n, signal);
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      if (world.down) throw netError({ sentBytes: 100 });
       const failure = world.putFailures[n]?.shift();
       if (failure) throw failure;
       onProgress?.(Math.floor(blob.size / 2));
       world.puts.push({ n, bytes: blob.size });
       world.stored.add(n);
+      world.storedHash.set(n, await sha256Hex(blob));
       onProgress?.(blob.size);
     } finally {
       world.active--;
     }
   };
 
-  world.sleep = async (ms) => { world.sleeps.push(ms); };
+  world.sleep = async (ms) => { world.sleeps.push(ms); world.clock += ms; }; // sleeping advances the fake clock
+  world.partHash = (file, n) => sha256Hex(partOf(file, n));
   return world;
 }
 
-const httpError = (status) => Object.assign(new Error(`HTTP ${status}`), { name: 'PartUploadError', status });
-const networkError = () => Object.assign(new Error('Network error'), { name: 'PartUploadError' }); // no status
-
-function makeFile(size, name = 'talk.mp4') {
-  return new File([new Uint8Array(size)], name, { type: 'video/mp4', lastModified: 1_700_000_000_000 });
-}
+const httpError = (status) => Object.assign(new Error(`HTTP ${status}`), { name: 'PartUploadError', status, sentBytes: 0, kind: 'http' });
+// A failure with no HTTP status. sentBytes > 0 means the connection had been working (a real drop);
+// sentBytes 0 means the request never started (CORS block / blocked host / no internet).
+const netError = ({ sentBytes = 0, kind = 'network' } = {}) => Object.assign(new Error('Network error'), { name: 'PartUploadError', sentBytes, kind });
 
 function makeUploader(world, extra = {}, file = makeFile(world.size)) {
   const states = [];
+  const snapshots = [];
   const uploader = new ChunkedUploader(file, {
-    api: world.api,
-    putPart: world.putPart,
-    sleep: world.sleep,
-    random: () => 1, // no jitter: delay = full exponential value
+    api: world.api, putPart: world.putPart, sleep: world.sleep,
+    now: () => Date.now() + world.clock,
+    random: () => 1, // no jitter: delay = the full exponential value
     waitForOnline: async () => {},
-    baseDelayMs: 100,
-    maxDelayMs: 10_000,
-    maxAttempts: 4,
-    concurrency: 3,
-    onChange: (s) => { if (states.at(-1) !== s.state) states.push(s.state); },
+    probeStorage: async () => false, // by default: "storage host unreachable" (internet down)
+    baseDelayMs: 100, maxDelayMs: 10_000, maxAttempts: 4, concurrency: 3,
+    giveUpAfterMs: 1e12,
+    onChange: (s) => { snapshots.push(s); if (states.at(-1) !== s.state) states.push(s.state); },
     ...extra,
   });
-  return { uploader, states };
+  return { uploader, states, snapshots };
 }
-
 const putsFor = (world, n) => world.puts.filter((p) => p.n === n).length;
 
 // ------------------------------------------------------------------------------------------------
 describe('happy path', () => {
   it('uploads every part with the right sizes, then completes once', async () => {
-    const world = createWorld({ size: 45, partSize: 10 });
+    const world = await createWorld({ size: 45, partSize: 10 });
     const { uploader, states } = makeUploader(world);
     const result = await uploader.start();
-
     expect(result.state).toBe(UploadState.COMPLETED);
     expect(result.percent).toBe(100);
-    expect(result.uploadedBytes).toBe(45);
     expect(result.upload.publicUrl).toBe('https://pub.test/video.mp4');
     expect(world.puts.map((p) => p.n).sort()).toEqual([1, 2, 3, 4, 5]);
-    expect(world.puts.find((p) => p.n === 5).bytes).toBe(5); // short last part
-    expect(world.puts.reduce((s, p) => s + p.bytes, 0)).toBe(45);
+    expect(world.puts.find((p) => p.n === 5).bytes).toBe(5);
     expect(world.completeCalls).toBe(1);
     expect(world.initiateCalls).toHaveLength(1);
     expect(states).toEqual([UploadState.PREPARING, UploadState.UPLOADING, UploadState.COMPLETING, UploadState.COMPLETED]);
   });
 
-  it('sends the file identity the server needs for idempotent initiate', async () => {
-    const world = createWorld({ size: 45 });
+  it('announces the SHA-256 of every part when asking for upload URLs (the integrity manifest)', async () => {
+    const file = makeFile(45);
+    const world = await createWorld({ size: 45 });
+    await makeUploader(world, {}, file).uploader.start();
+    const signed = new Map(world.signedHashes.map((p) => [p.partNumber, p.sha256]));
+    expect([...signed.keys()].sort()).toEqual([1, 2, 3, 4, 5]);
+    for (const n of [1, 2, 3, 4, 5]) expect(signed.get(n)).toBe(await world.partHash(file, n));
+    // and what really reached storage is what was announced
+    for (const n of [1, 2, 3, 4, 5]) expect(world.storedHash.get(n)).toBe(signed.get(n));
+  });
+
+  it('sends the content fingerprint the server needs for idempotent initiate', async () => {
+    const world = await createWorld({ size: 45 });
     await makeUploader(world).uploader.start();
-    const body = world.initiateCalls[0];
-    expect(body).toMatchObject({ filename: 'talk.mp4', size: 45, contentType: 'video/mp4' });
-    expect(body.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+    expect(world.initiateCalls[0]).toMatchObject({ filename: 'talk.mp4', size: 45, contentType: 'video/mp4' });
+    expect(world.initiateCalls[0].fingerprint).toMatch(/^[0-9a-f]{64}$/);
   });
 
   it('never has more than `concurrency` parts in flight, and does use the parallelism', async () => {
-    const world = createWorld({ size: 100, partSize: 10 });
+    const world = await createWorld({ size: 100, partSize: 10 });
     world.gate = () => new Promise((r) => setTimeout(r, 5));
-    const { uploader } = makeUploader(world, { concurrency: 3 });
-    await uploader.start();
+    await makeUploader(world, { concurrency: 3 }).uploader.start();
     expect(world.peakActive).toBe(3);
     expect(world.puts).toHaveLength(10);
   });
 
   it('asks for upload URLs in batches, not one request per part', async () => {
-    const world = createWorld({ size: 100, partSize: 10 });
+    const world = await createWorld({ size: 100, partSize: 10 });
     await makeUploader(world, { signBatchSize: 4, concurrency: 1 }).uploader.start();
     expect(world.signCalls.length).toBeLessThanOrEqual(3);
     expect(world.signCalls.flat().sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   });
 
   it('reports monotonic progress that ends at exactly 100%', async () => {
-    const world = createWorld({ size: 45 });
-    const seen = [];
-    const { uploader } = makeUploader(world, { concurrency: 1, onChange: (s) => seen.push(s.uploadedBytes) });
+    const world = await createWorld({ size: 45 });
+    const { uploader, snapshots } = makeUploader(world, { concurrency: 1 });
     await uploader.start();
+    const seen = snapshots.map((s) => s.uploadedBytes);
     for (let i = 1; i < seen.length; i++) expect(seen[i]).toBeGreaterThanOrEqual(seen[i - 1]);
     expect(seen.at(-1)).toBe(45);
   });
 });
 
-describe('resuming from the checkpoint', () => {
-  it('uploads ONLY the parts the server says are missing', async () => {
-    const world = createWorld({ size: 45, stored: [1, 2, 3] });
-    const { uploader } = makeUploader(world);
-    const result = await uploader.start();
+describe('resuming: the checkpoint is verified against THIS file', () => {
+  it('uploads only the missing parts when the stored parts match the file', async () => {
+    const world = await createWorld({ size: 45, stored: [1, 2, 3] });
+    const result = await makeUploader(world).uploader.start();
     expect(result.state).toBe(UploadState.COMPLETED);
     expect(world.puts.map((p) => p.n).sort()).toEqual([4, 5]);
     expect(result.resumedBytes).toBe(30);
   });
 
-  it('returns immediately when the file was already uploaded (no part is sent)', async () => {
-    const world = createWorld({ size: 45, status: 'completed' });
+  it('re-sends a stored part whose content differs (same name/size/fingerprint, edited in an unsampled region)', async () => {
+    const original = makeFile(45, 1);
+    const edited = new File([(() => { const b = bytesOf(45, 1); b[15] ^= 0xff; return b; })()], 'talk.mp4', { type: 'video/mp4' }); // byte inside part 2
+    const world = await createWorld({ size: 45, stored: [1, 2, 3], previous: original });
+    const sameFingerprint = async () => 'a'.repeat(64);
+    const { uploader } = makeUploader(world, { computeFingerprint: sameFingerprint }, edited);
+    const result = await uploader.start();
+    expect(result.state).toBe(UploadState.COMPLETED);
+    expect(world.puts.map((p) => p.n).sort()).toEqual([2, 4, 5]); // 1 and 3 matched; 2 was different; 4, 5 were missing
+    expect(world.storedHash.get(2)).toBe(await world.partHash(edited, 2));
+    expect(result.resumedBytes).toBe(20);
+  });
+
+  it('a completely different video can never inherit another video\'s parts', async () => {
+    const world = await createWorld({ size: 45, stored: [1, 2, 3, 4], previous: makeFile(45, 1) });
+    const other = makeFile(45, 7);
+    const { uploader } = makeUploader(world, { computeFingerprint: async () => 'b'.repeat(64) }, other);
+    const result = await uploader.start();
+    expect(result.state).toBe(UploadState.COMPLETED);
+    expect(world.puts.map((p) => p.n).sort()).toEqual([1, 2, 3, 4, 5]);
+    for (let n = 1; n <= 5; n++) expect(world.storedHash.get(n)).toBe(await world.partHash(other, n));
+    expect(result.resumedBytes).toBe(0);
+  });
+
+  it('does not trust a stored part the server has no recorded hash for', async () => {
+    const world = await createWorld({ size: 45, stored: [1, 2, 3] });
+    world.hashes.delete(2);
+    await makeUploader(world).uploader.start();
+    expect(world.puts.map((p) => p.n).sort()).toEqual([2, 4, 5]);
+  });
+
+  it('tells the user it is verifying, and when parts did not match', async () => {
+    const world = await createWorld({ size: 45, stored: [1, 2], previous: makeFile(45, 9) });
+    const { uploader, snapshots } = makeUploader(world, { computeFingerprint: async () => 'c'.repeat(64) });
+    await uploader.start();
+    expect(snapshots.some((s) => /Verifying previous progress/.test(s.notice))).toBe(true);
+    expect(snapshots.some((s) => /did not match this file/.test(s.notice))).toBe(true);
+  });
+
+  it('returns immediately when the file was already uploaded (nothing is sent or hashed)', async () => {
+    const world = await createWorld({ size: 45, status: 'completed' });
     const result = await makeUploader(world).uploader.start();
     expect(result.state).toBe(UploadState.COMPLETED);
     expect(world.puts).toHaveLength(0);
@@ -181,120 +228,210 @@ describe('resuming from the checkpoint', () => {
   });
 
   it('a brand-new uploader for the same file (page reload) continues where the old one stopped', async () => {
-    const world = createWorld({ size: 45 });
-    world.putFailures[4] = [networkError(), networkError(), networkError(), networkError()]; // part 4 always dies
+    const world = await createWorld({ size: 45 });
+    world.putFailures[4] = [httpError(400)]; // part 4 is rejected for good: the first run ends in an error
     const first = makeUploader(world, { concurrency: 1 });
     expect((await first.uploader.start()).state).toBe(UploadState.ERROR);
-    const sentBefore = world.puts.map((p) => p.n);
-    expect(sentBefore).toEqual([1, 2, 3]);
+    expect(world.puts.map((p) => p.n)).toEqual([1, 2, 3]);
 
-    // "reload the page": brand-new uploader object, same file, same server-side checkpoint
-    const second = makeUploader(world, { concurrency: 1 });
+    const second = makeUploader(world, { concurrency: 1 }); // "reload the page": new object, same file
     const result = await second.uploader.start();
     expect(result.state).toBe(UploadState.COMPLETED);
-    for (const n of [1, 2, 3]) expect(putsFor(world, n)).toBe(1); // never re-sent
+    for (const n of [1, 2, 3]) expect(putsFor(world, n)).toBe(1);
     expect(world.puts.map((p) => p.n).slice(3)).toEqual([4, 5]);
   });
 });
 
-describe('network failures and retries', () => {
-  it('retries a failing part with exponential backoff, then succeeds', async () => {
-    const world = createWorld({ size: 45 });
-    world.putFailures[2] = [httpError(503), networkError(), httpError(500)];
-    const { uploader } = makeUploader(world, { maxAttempts: 6 });
+describe('a lost connection never ends the upload', () => {
+  it('rides out a LONG outage on one part (60 consecutive failures) and still finishes', async () => {
+    const world = await createWorld({ size: 45 });
+    world.putFailures[2] = Array.from({ length: 60 }, () => netError({ sentBytes: 4096 }));
+    const { uploader, states } = makeUploader(world, { concurrency: 1 });
     const result = await uploader.start();
     expect(result.state).toBe(UploadState.COMPLETED);
-    expect(world.sleeps).toEqual([100, 200, 400]);
+    expect(states).not.toContain(UploadState.ERROR);
+    expect(world.sleeps.length).toBe(60);
+    expect(Math.max(...world.sleeps)).toBe(10_000); // backoff is capped, not unbounded
     expect(putsFor(world, 2)).toBe(1);
   });
 
-  it('caps the backoff delay and applies jitter', async () => {
-    const world = createWorld({ size: 10, partSize: 10 });
-    world.putFailures[1] = Array.from({ length: 5 }, () => networkError());
-    const { uploader } = makeUploader(world, { maxAttempts: 7, baseDelayMs: 1000, maxDelayMs: 3000, random: () => 0 });
-    await uploader.start();
-    // random()=0 -> 50% of min(cap, base*2^(n-1)): 500, 1000, 1500, 1500, 1500
-    expect(world.sleeps).toEqual([500, 1000, 1500, 1500, 1500]);
+  it('backoff is exponential, capped, and jittered', async () => {
+    const world = await createWorld({ size: 10, partSize: 10 });
+    world.putFailures[1] = Array.from({ length: 6 }, () => httpError(503));
+    await makeUploader(world, { baseDelayMs: 1000, maxDelayMs: 3000, random: () => 0 }).uploader.start();
+    expect(world.sleeps).toEqual([500, 1000, 1500, 1500, 1500, 1500]); // 50% of min(cap, base*2^(n-1))
   });
 
-  it('gives up after maxAttempts with a helpful message, keeping finished parts', async () => {
-    const world = createWorld({ size: 45 });
-    world.putFailures[3] = Array.from({ length: 10 }, () => networkError());
-    const { uploader } = makeUploader(world, { maxAttempts: 3, concurrency: 1 });
-    const result = await uploader.start();
-    expect(result.state).toBe(UploadState.ERROR);
-    expect(result.error).toMatch(/Part 3 could not be uploaded after 3 attempts/);
-    expect(result.error).toMatch(/will not be sent again/);
-    expect(world.completeCalls).toBe(0);
-    expect(uploader.completedParts.has(1) && uploader.completedParts.has(2)).toBe(true);
-  });
-
-  it('after an error, start() resumes and sends only what is left', async () => {
-    const world = createWorld({ size: 45 });
-    world.putFailures[3] = Array.from({ length: 10 }, () => networkError());
-    const { uploader } = makeUploader(world, { maxAttempts: 3, concurrency: 1 });
-    expect((await uploader.start()).state).toBe(UploadState.ERROR);
-
-    world.putFailures[3] = []; // network is back
+  it('a whole-network outage hitting ALL in-flight parts at once is waited out, then everything finishes', async () => {
+    const world = await createWorld({ size: 100, partSize: 10 });
+    world.down = true;
+    world.sleep = async (ms) => { world.sleeps.push(ms); world.clock += ms; if (world.sleeps.length >= 25) world.down = false; };
+    const { uploader, states } = makeUploader(world, { concurrency: 3 });
     const result = await uploader.start();
     expect(result.state).toBe(UploadState.COMPLETED);
-    for (let n = 1; n <= 5; n++) expect(putsFor(world, n)).toBe(1); // every part stored exactly once
+    expect(states).not.toContain(UploadState.ERROR);
+    expect(world.sleeps.length).toBeGreaterThanOrEqual(25);
+    for (let n = 1; n <= 10; n++) expect(putsFor(world, n)).toBe(1); // each part stored exactly once
+  });
+
+  it('shows "reconnecting" while waiting and clears it as soon as data flows again', async () => {
+    const world = await createWorld({ size: 30 });
+    world.putFailures[2] = [netError({ sentBytes: 10 }), netError({ sentBytes: 10 })];
+    const { uploader, snapshots } = makeUploader(world, { concurrency: 1 });
+    await uploader.start();
+    const waiting = snapshots.filter((s) => s.reconnecting);
+    expect(waiting.length).toBeGreaterThan(0);
+    expect(waiting[0].notice).toMatch(/Connection lost.*Retrying in 0\.1s|Retrying in 1s/);
+    expect(waiting[0].notice).toMatch(/progress is saved/);
+    expect(snapshots.at(-1).reconnecting).toBe(false);
+    expect(snapshots.at(-1).retries).toBe(2);
+  });
+
+  it('keeps going through repeated outages: success between outages resets the failure streak', async () => {
+    const world = await createWorld({ size: 60, partSize: 10 });
+    for (const n of [1, 3, 5]) world.putFailures[n] = Array.from({ length: 6 }, () => netError({ sentBytes: 50 }));
+    const result = await makeUploader(world, { concurrency: 1, giveUpAfterMs: 30_000 }).uploader.start();
+    expect(result.state).toBe(UploadState.COMPLETED); // three outages, each shorter than giveUpAfterMs, none fatal
+  });
+
+  it('retries 5xx and 429 from storage the same patient way', async () => {
+    const world = await createWorld({ size: 30 });
+    world.putFailures[1] = [httpError(500), httpError(502), httpError(503), httpError(429), httpError(408)];
+    expect((await makeUploader(world, { concurrency: 1 }).uploader.start()).state).toBe(UploadState.COMPLETED);
   });
 
   it('does not burn retry attempts while the browser is offline; continues when it is back', async () => {
-    const world = createWorld({ size: 30 });
+    const world = await createWorld({ size: 30 });
     let online = false;
     const waiting = [];
-    const { uploader } = makeUploader(world, {
-      waitForOnline: () => (online ? Promise.resolve() : new Promise((r) => waiting.push(r))),
-    });
+    const { uploader } = makeUploader(world, { waitForOnline: () => (online ? Promise.resolve() : new Promise((r) => waiting.push(r))) });
     const run = uploader.start();
     await new Promise((r) => setTimeout(r, 20));
     expect(world.puts).toHaveLength(0);
-    expect(world.initiateCalls).toHaveLength(0); // nothing is attempted while offline
+    expect(world.initiateCalls).toHaveLength(0);
     online = true;
     waiting.forEach((r) => r());
-    const result = await run;
-    expect(result.state).toBe(UploadState.COMPLETED);
-    expect(world.sleeps).toEqual([]); // no backoff was consumed
-  });
-
-  it('retries the initial server call on transient errors', async () => {
-    const world = createWorld({ size: 30 });
-    world.initiateFailures = [new ApiError(0, 'Unable to reach the server'), new ApiError(503, 'down')];
-    const result = await makeUploader(world).uploader.start();
-    expect(result.state).toBe(UploadState.COMPLETED);
-    expect(world.initiateCalls).toHaveLength(3);
-    expect(world.sleeps).toEqual([100, 200]);
-  });
-
-  it('retries signing failures too', async () => {
-    const world = createWorld({ size: 30 });
-    world.signFailures = [new ApiError(502, 'storage down')];
-    const result = await makeUploader(world, { concurrency: 1, signBatchSize: 1 }).uploader.start();
-    expect(result.state).toBe(UploadState.COMPLETED);
-    expect(world.sleeps.length).toBe(1);
-  });
-
-  it('refreshes an expired presigned URL (403) and retries immediately without backoff', async () => {
-    const world = createWorld({ size: 30 });
-    world.putFailures[1] = [httpError(403)];
-    const result = await makeUploader(world, { concurrency: 1, signBatchSize: 1 }).uploader.start();
-    expect(result.state).toBe(UploadState.COMPLETED);
-    expect(world.signCalls.flat().filter((n) => n === 1)).toHaveLength(2); // signed twice
+    expect((await run).state).toBe(UploadState.COMPLETED);
     expect(world.sleeps).toEqual([]);
   });
 
-  it('re-signs URLs that are about to expire instead of using them', async () => {
-    const world = createWorld({ size: 30, partSize: 10 });
-    world.expiresInMs = 30_000; // inside the 60 s safety margin: every URL counts as stale
-    const { uploader } = makeUploader(world, { concurrency: 1, signBatchSize: 1 });
-    await uploader.start();
-    expect(world.signCalls).toHaveLength(3); // one fresh URL per part, never reused after expiry
+  it('wakes from a backoff sleep the moment the browser comes back online', async () => {
+    vi.useFakeTimers();
+    try {
+      let woke = false;
+      const sleeping = wakeableSleep(60_000).then(() => { woke = true; });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(woke).toBe(false);
+      window.dispatchEvent(new Event('online'));
+      await sleeping;
+      expect(woke).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it('does not retry permanent storage rejections (4xx)', async () => {
-    const world = createWorld({ size: 30 });
+  it('wakeableSleep also ends when the run is stopped', async () => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      let woke = false;
+      const sleeping = wakeableSleep(60_000, controller.signal).then(() => { woke = true; });
+      controller.abort();
+      await sleeping;
+      expect(woke).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('only a very long continuous outage with NO progress ends the run, and Resume then continues from the checkpoint', async () => {
+    const world = await createWorld({ size: 45 });
+    world.down = true;
+    const first = makeUploader(world, { concurrency: 1, giveUpAfterMs: 5_000 });
+    const r1 = await first.uploader.start();
+    expect(r1.state).toBe(UploadState.ERROR);
+    expect(r1.error).toMatch(/progress is saved.*Resume/);
+    expect(world.puts).toHaveLength(0);
+
+    world.down = false; // connectivity returns later
+    const r2 = await first.uploader.start();
+    expect(r2.state).toBe(UploadState.COMPLETED);
+    for (let n = 1; n <= 5; n++) expect(putsFor(world, n)).toBe(1);
+  });
+});
+
+describe('setup problems are reported at once instead of retried forever (e.g. a missing CORS rule)', () => {
+  it('first part never works, request never starts, storage host IS reachable -> fail fast with the likely cause', async () => {
+    const world = await createWorld({ size: 45 });
+    world.putFailures[1] = Array.from({ length: 50 }, () => netError({ sentBytes: 0 }));
+    const probe = vi.fn(async () => true);
+    const { uploader } = makeUploader(world, { concurrency: 1, probeStorage: probe });
+    const result = await uploader.start();
+    expect(result.state).toBe(UploadState.ERROR);
+    expect(result.error).toMatch(/refusing to send the video/);
+    expect(result.error).toMatch(/CORS/);
+    expect(result.error).toMatch(/check:storage/);
+    expect(world.sleeps).toHaveLength(3); // 4 attempts, not 50
+    expect(probe).toHaveBeenCalledWith('https://storage.test');
+  });
+
+  it('the same symptom with storage unreachable (no internet) is waited out instead of blamed on setup', async () => {
+    const world = await createWorld({ size: 30 });
+    world.putFailures[1] = Array.from({ length: 12 }, () => netError({ sentBytes: 0 }));
+    const { uploader, snapshots } = makeUploader(world, { concurrency: 1, probeStorage: async () => false });
+    const result = await uploader.start();
+    expect(result.state).toBe(UploadState.COMPLETED);
+    expect(snapshots.some((s) => /check your internet connection/.test(s.notice))).toBe(true);
+  });
+
+  it('never blames the setup once a part has been stored in this run (the path is proven to work)', async () => {
+    const world = await createWorld({ size: 30 });
+    world.putFailures[2] = Array.from({ length: 20 }, () => netError({ sentBytes: 0 }));
+    const { uploader } = makeUploader(world, { concurrency: 1, probeStorage: async () => true });
+    expect((await uploader.start()).state).toBe(UploadState.COMPLETED);
+  });
+
+  it('a stalled connection (bytes were flowing) is a network problem, never a setup problem', async () => {
+    const world = await createWorld({ size: 10, partSize: 10 });
+    world.putFailures[1] = Array.from({ length: 9 }, () => netError({ sentBytes: 0, kind: 'stalled' }));
+    const { uploader } = makeUploader(world, { probeStorage: async () => true });
+    expect((await uploader.start()).state).toBe(UploadState.COMPLETED);
+  });
+
+  it('a request that sent bytes before failing is a network problem, never a setup problem', async () => {
+    const world = await createWorld({ size: 10, partSize: 10 });
+    world.putFailures[1] = Array.from({ length: 9 }, () => netError({ sentBytes: 1 }));
+    expect((await makeUploader(world, { probeStorage: async () => true }).uploader.start()).state).toBe(UploadState.COMPLETED);
+  });
+
+  it('after the CORS fix, pressing Resume simply works', async () => {
+    const world = await createWorld({ size: 30 });
+    world.putFailures[1] = Array.from({ length: 4 }, () => netError({ sentBytes: 0 }));
+    const { uploader } = makeUploader(world, { concurrency: 1, probeStorage: async () => true });
+    expect((await uploader.start()).state).toBe(UploadState.ERROR);
+    expect((await uploader.start()).state).toBe(UploadState.COMPLETED);
+  });
+
+  it('persistent 403s (bad token permissions / clock) are bounded and name the likely cause', async () => {
+    const world = await createWorld({ size: 30 });
+    world.putFailures[1] = Array.from({ length: 50 }, () => httpError(403));
+    const result = await makeUploader(world, { concurrency: 1, maxAttempts: 4 }).uploader.start();
+    expect(result.state).toBe(UploadState.ERROR);
+    expect(result.error).toMatch(/refused part 1 \(HTTP 403\).*Object Read & Write/);
+    expect(world.signCalls.flat().filter((n) => n === 1).length).toBe(4); // a FRESH URL each time
+  });
+
+  it('refreshes an expired presigned URL (one 403) and retries immediately without backoff', async () => {
+    const world = await createWorld({ size: 30 });
+    world.putFailures[1] = [httpError(403)];
+    const result = await makeUploader(world, { concurrency: 1, signBatchSize: 1 }).uploader.start();
+    expect(result.state).toBe(UploadState.COMPLETED);
+    expect(world.signCalls.flat().filter((n) => n === 1)).toHaveLength(2);
+    expect(world.sleeps).toEqual([]);
+  });
+
+  it('does not retry other permanent storage rejections (4xx)', async () => {
+    const world = await createWorld({ size: 30 });
     world.putFailures[2] = [httpError(400), httpError(400)];
     const result = await makeUploader(world, { concurrency: 1 }).uploader.start();
     expect(result.state).toBe(UploadState.ERROR);
@@ -302,17 +439,8 @@ describe('network failures and retries', () => {
     expect(world.sleeps).toEqual([]);
   });
 
-  it('fails clearly (no retry storm) on a rule violation like too many active uploads', async () => {
-    const world = createWorld({ size: 30 });
-    world.initiateFailures = [new ApiError(429, 'You already have 3 uploads in progress.', { reason: 'too_many_active_uploads' })];
-    const result = await makeUploader(world).uploader.start();
-    expect(result.state).toBe(UploadState.ERROR);
-    expect(result.error).toMatch(/3 uploads in progress/);
-    expect(world.initiateCalls).toHaveLength(1);
-  });
-
   it('stops all workers promptly when one part fails fatally', async () => {
-    const world = createWorld({ size: 100, partSize: 10 });
+    const world = await createWorld({ size: 100, partSize: 10 });
     world.putFailures[1] = [httpError(400)];
     world.gate = () => new Promise((r) => setTimeout(r, 5));
     const result = await makeUploader(world, { concurrency: 2 }).uploader.start();
@@ -321,52 +449,91 @@ describe('network failures and retries', () => {
   });
 });
 
-describe('server-side verification', () => {
+describe('server calls (start / sign / finish)', () => {
+  it('fails fast, with a clear message, if the API was never reachable', async () => {
+    const world = await createWorld({ size: 30 });
+    world.initiateFailures = Array.from({ length: 10 }, () => new ApiError(0, 'Unable to reach the server'));
+    const result = await makeUploader(world).uploader.start();
+    expect(result.state).toBe(UploadState.ERROR);
+    expect(result.error).toMatch(/Could not reach the server/);
+    expect(world.initiateCalls).toHaveLength(4);
+  });
+
+  it('retries the initial call on a couple of transient errors', async () => {
+    const world = await createWorld({ size: 30 });
+    world.initiateFailures = [new ApiError(0, 'down'), new ApiError(503, 'down')];
+    expect((await makeUploader(world).uploader.start()).state).toBe(UploadState.COMPLETED);
+    expect(world.sleeps).toEqual([100, 200]);
+  });
+
+  it('once the API has answered, a later outage on sign or finish is waited out, not fatal', async () => {
+    const world = await createWorld({ size: 30 });
+    world.signFailures = Array.from({ length: 12 }, () => new ApiError(0, 'offline'));
+    world.completeScript = Array.from({ length: 9 }, () => new ApiError(503, 'down'));
+    const result = await makeUploader(world, { concurrency: 1, signBatchSize: 1 }).uploader.start();
+    expect(result.state).toBe(UploadState.COMPLETED);
+    expect(world.sleeps.length).toBe(21);
+  });
+
+  it('waits for a session that another request is still creating (409 initiating)', async () => {
+    const world = await createWorld({ size: 30 });
+    world.initiateFailures = [new ApiError(409, 'still being set up', { reason: 'initiating' })];
+    expect((await makeUploader(world).uploader.start()).state).toBe(UploadState.COMPLETED);
+  });
+
+  it('fails clearly (no retry storm) on a rule violation like too many active uploads', async () => {
+    const world = await createWorld({ size: 30 });
+    world.initiateFailures = [new ApiError(429, 'You already have 3 uploads in progress.', { reason: 'too_many_active_uploads' })];
+    const result = await makeUploader(world).uploader.start();
+    expect(result.state).toBe(UploadState.ERROR);
+    expect(result.error).toMatch(/3 uploads in progress/);
+    expect(world.initiateCalls).toHaveLength(1);
+  });
+
+  it('surfaces quota errors from the server without retrying', async () => {
+    const world = await createWorld({ size: 30 });
+    world.initiateFailures = [new ApiError(413, 'This file would exceed your upload storage quota.', { reason: 'user_quota_exceeded' })];
+    const result = await makeUploader(world).uploader.start();
+    expect(result.error).toMatch(/storage quota/);
+    expect(world.initiateCalls).toHaveLength(1);
+  });
+
+  it('stops with the server\'s message if the upload was terminated for a size violation', async () => {
+    const world = await createWorld({ size: 30 });
+    world.signFailures = [new ApiError(409, 'stopped: a part exceeded its allowed size', { reason: 'part_size_violation' })];
+    const result = await makeUploader(world, { concurrency: 1 }).uploader.start();
+    expect(result.state).toBe(UploadState.ERROR);
+    expect(result.error).toMatch(/exceeded its allowed size/);
+  });
+
   it('re-sends parts the server reports missing or damaged, then completes', async () => {
-    const world = createWorld({ size: 45 });
-    // First complete(): the server found part 2 damaged and dropped it from its checkpoint.
-    world.completeScript = [];
+    const world = await createWorld({ size: 45 });
     const realComplete = world.api.complete;
     let first = true;
     world.api.complete = async (...args) => {
       if (first) {
-        first = false;
-        world.completeCalls++;
-        world.stored.delete(2);
+        first = false; world.completeCalls++; world.stored.delete(2);
         throw new ApiError(409, 'Upload is incomplete', { reason: 'incomplete', missingParts: [2] });
       }
       return realComplete(...args);
     };
     const result = await makeUploader(world).uploader.start();
     expect(result.state).toBe(UploadState.COMPLETED);
-    expect(putsFor(world, 2)).toBe(2); // the damaged part, and only that part, was sent again
+    expect(putsFor(world, 2)).toBe(2);
     for (const n of [1, 3, 4, 5]) expect(putsFor(world, n)).toBe(1);
   });
 
-  it('waits and asks again when another request is finalizing (409 in_progress)', async () => {
-    const world = createWorld({ size: 30 });
-    world.completeScript = [
-      new ApiError(409, 'being finalized', { reason: 'in_progress' }),
-      new ApiError(409, 'being finalized', { reason: 'in_progress' }),
-    ];
-    const result = await makeUploader(world).uploader.start();
-    expect(result.state).toBe(UploadState.COMPLETED);
+  it('waits and asks again while another request is finalizing (409 in_progress)', async () => {
+    const world = await createWorld({ size: 30 });
+    world.completeScript = [new ApiError(409, 'finalizing', { reason: 'in_progress' }), new ApiError(409, 'finalizing', { reason: 'in_progress' })];
+    expect((await makeUploader(world).uploader.start()).state).toBe(UploadState.COMPLETED);
     expect(world.completeCalls).toBe(3);
     expect(world.sleeps).toEqual([100, 200]);
   });
 
-  it('retries complete() when the server is briefly unavailable (502)', async () => {
-    const world = createWorld({ size: 30 });
-    world.completeScript = [new ApiError(502, 'storage down', { reason: 'storage_unavailable' })];
-    const result = await makeUploader(world).uploader.start();
-    expect(result.state).toBe(UploadState.COMPLETED);
-    expect(world.completeCalls).toBe(2);
-  });
-
   it('reports an error if the file on disk no longer matches the session', async () => {
-    const world = createWorld({ size: 45 });
-    const shrunk = makeFile(30); // server expects 45 bytes
-    const result = await makeUploader(world, {}, shrunk).uploader.start();
+    const world = await createWorld({ size: 45 });
+    const result = await makeUploader(world, {}, makeFile(30)).uploader.start();
     expect(result.state).toBe(UploadState.ERROR);
     expect(result.error).toMatch(/changed on disk/);
   });
@@ -374,29 +541,22 @@ describe('server-side verification', () => {
 
 describe('pause, resume and cancel', () => {
   it('pause stops sending; resume continues without re-sending finished parts', async () => {
-    const world = createWorld({ size: 60, partSize: 10 });
+    const world = await createWorld({ size: 60, partSize: 10 });
     let release;
     const hold = new Promise((r) => { release = r; });
     world.gate = async (n, signal) => {
-      if (n === 3) {
-        await new Promise((resolve) => {
-          signal?.addEventListener('abort', resolve, { once: true });
-          hold.then(resolve);
-        });
-      }
+      if (n === 3) await new Promise((resolve) => { signal?.addEventListener('abort', resolve, { once: true }); hold.then(resolve); });
     };
     const { uploader } = makeUploader(world, { concurrency: 1 });
     const run = uploader.start();
-    await new Promise((r) => setTimeout(r, 20)); // parts 1,2 done; part 3 is held open
+    await new Promise((r) => setTimeout(r, 40));
     expect(world.puts.map((p) => p.n)).toEqual([1, 2]);
-
     uploader.pause();
     expect(uploader.state).toBe(UploadState.PAUSED);
     await run;
-    const sentWhilePaused = world.puts.length;
-    await new Promise((r) => setTimeout(r, 20));
-    expect(world.puts).toHaveLength(sentWhilePaused); // nothing more is sent while paused
-
+    const sent = world.puts.length;
+    await new Promise((r) => setTimeout(r, 30));
+    expect(world.puts).toHaveLength(sent);
     world.gate = null;
     const result = await uploader.start();
     expect(result.state).toBe(UploadState.COMPLETED);
@@ -405,64 +565,120 @@ describe('pause, resume and cancel', () => {
     release();
   });
 
-  it('cancel stops uploading and tells the server to discard the upload', async () => {
-    const world = createWorld({ size: 100, partSize: 10 });
-    world.gate = (n, signal) => new Promise((resolve) => { setTimeout(resolve, 5); signal?.addEventListener('abort', resolve, { once: true }); });
+  it('pause also interrupts a backoff wait during an outage', async () => {
+    const world = await createWorld({ size: 30 });
+    world.down = true;
+    let reachedSleep;
+    const sleeping = new Promise((r) => { reachedSleep = r; });
+    world.sleep = (ms, signal) => new Promise((resolve) => { reachedSleep(); signal?.addEventListener('abort', resolve, { once: true }); });
     const { uploader } = makeUploader(world, { concurrency: 1 });
     const run = uploader.start();
-    await new Promise((r) => setTimeout(r, 12));
+    await sleeping;
+    uploader.pause();
+    await run;
+    expect(uploader.state).toBe(UploadState.PAUSED);
+  });
+
+  it('cancel stops uploading and tells the server to discard the upload', async () => {
+    const world = await createWorld({ size: 100, partSize: 10 });
+    world.gate = (n, signal) => new Promise((resolve) => { setTimeout(resolve, 25); signal?.addEventListener('abort', resolve, { once: true }); });
+    const { uploader } = makeUploader(world, { concurrency: 1 });
+    const run = uploader.start();
+    await new Promise((r) => setTimeout(r, 70)); // a few parts are done; most are not
+    expect(world.puts.length).toBeGreaterThan(0);
+    expect(world.puts.length).toBeLessThan(10);
     await uploader.cancel();
     expect(uploader.state).toBe(UploadState.CANCELLED);
     expect(world.abortCalls).toBe(1);
     await run;
     const count = world.puts.length;
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, 40));
     expect(world.puts).toHaveLength(count);
     expect(world.completeCalls).toBe(0);
   });
 
-  it('cancel still ends cleanly if the server cannot be reached', async () => {
-    const world = createWorld({ size: 30 });
-    world.api.abort = async () => { throw new ApiError(0, 'offline'); };
-    const { uploader } = makeUploader(world);
-    await uploader.start();
-    await uploader.cancel();
-    expect(uploader.state).toBe(UploadState.COMPLETED); // already finished: cancel is a no-op
-  });
-
   it('calling start() twice does not start two uploads', async () => {
-    const world = createWorld({ size: 45 });
+    const world = await createWorld({ size: 45 });
     const { uploader } = makeUploader(world);
     const a = uploader.start();
-    const b = uploader.start();
-    expect(a).toBe(b);
+    expect(uploader.start()).toBe(a);
     await a;
     expect(world.initiateCalls).toHaveLength(1);
     expect(world.puts).toHaveLength(5);
   });
 });
 
-describe('fingerprint', () => {
-  it('is a stable 64-char hex string that changes with name, size or modified time', async () => {
-    const f = (name, size, lastModified) => new File([new Uint8Array(size)], name, { lastModified });
-    const base = await computeFingerprint(f('a.mp4', 10, 1000));
-    expect(base).toMatch(/^[0-9a-f]{64}$/);
-    expect(await computeFingerprint(f('a.mp4', 10, 1000))).toBe(base);
-    expect(await computeFingerprint(f('b.mp4', 10, 1000))).not.toBe(base);
-    expect(await computeFingerprint(f('a.mp4', 11, 1000))).not.toBe(base);
-    expect(await computeFingerprint(f('a.mp4', 10, 1001))).not.toBe(base);
+describe('fingerprint (content-based identity)', () => {
+  const file = (bytes, name = 'a.mp4', lastModified = 1) => new File([bytes], name, { lastModified });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('is a stable 64-char hex string', async () => {
+    const f = await computeFingerprint(file(bytesOf(100)));
+    expect(f).toMatch(/^[0-9a-f]{64}$/);
+    expect(await computeFingerprint(file(bytesOf(100)))).toBe(f);
   });
 
-  it('falls back to a deterministic hash where crypto.subtle is unavailable (plain http)', async () => {
-    const original = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
-    Object.defineProperty(globalThis, 'crypto', { value: {}, configurable: true });
-    try {
-      const file = new File([new Uint8Array(5)], 'a.mp4', { lastModified: 5 });
-      const a = await computeFingerprint(file);
-      expect(a).toMatch(/^[0-9a-f]{64}$/);
-      expect(await computeFingerprint(file)).toBe(a);
-    } finally {
-      Object.defineProperty(globalThis, 'crypto', original);
+  it('is the same for the same CONTENT even if renamed or re-saved (resume still finds its upload)', async () => {
+    expect(await computeFingerprint(file(bytesOf(100), 'a.mp4', 1))).toBe(await computeFingerprint(file(bytesOf(100), 'renamed.mp4', 999)));
+  });
+
+  it('differs for different content, even with identical name, size and modified time', async () => {
+    const a = bytesOf(100, 1);
+    const b = bytesOf(100, 2);
+    expect(await computeFingerprint(file(a, 'same.mp4', 5))).not.toBe(await computeFingerprint(file(b, 'same.mp4', 5)));
+  });
+
+  it('differs when only the size differs', async () => {
+    expect(await computeFingerprint(file(new Uint8Array(100)))).not.toBe(await computeFingerprint(file(new Uint8Array(101))));
+  });
+
+  it('samples the head, tail and 32 middle windows of a large file (reads 4 MiB, not the whole 5 GiB)', () => {
+    const MiB = 1024 * 1024;
+    const size = 5 * 1024 * MiB; // 5 GiB
+    const plan = samplePlan(size);
+    expect(plan).toHaveLength(34);
+    expect(plan[0]).toEqual([0, MiB]);
+    expect(plan[1]).toEqual([size - MiB, size]);
+    const read = plan.reduce((s, [a, b]) => s + (b - a), 0);
+    expect(read).toBe(4 * MiB);
+    for (const [a, b] of plan.slice(2)) expect(a >= MiB && b <= size - MiB).toBe(true);
+    for (let i = 3; i < plan.length; i++) expect(plan[i][0]).toBeGreaterThan(plan[i - 1][0]); // spread evenly, in order
+  });
+
+  it('changes when a SAMPLED byte of a large file changes (head, tail, middle window)', async () => {
+    const MiB = 1024 * 1024;
+    const base = new Uint8Array(6 * MiB);
+    const fp = (mutate) => { const b = base.slice(); mutate(b); return computeFingerprint(file(b)); };
+    const original = await fp(() => {});
+    expect(await fp((b) => { b[10] = 1; })).not.toBe(original);
+    expect(await fp((b) => { b[b.length - 5] = 1; })).not.toBe(original);
+    const [from] = samplePlan(base.length)[5];
+    expect(await fp((b) => { b[from + 100] = 1; })).not.toBe(original);
+  });
+
+  it('falls back to a pure-JS SHA-256 where crypto.subtle is unavailable (plain http), with identical output', async () => {
+    const f = file(bytesOf(5000));
+    const native = await computeFingerprint(f);
+    vi.stubGlobal('crypto', {});
+    expect(await computeFingerprint(f)).toBe(native);
+  });
+});
+
+describe('sha256', () => {
+  const enc = (s) => new TextEncoder().encode(s);
+  it('matches the standard test vectors', () => {
+    expect(sha256HexOfBytes(enc(''))).toBe('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+    expect(sha256HexOfBytes(enc('abc'))).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+    expect(sha256HexOfBytes(enc('abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq'))).toBe('248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1');
+    expect(sha256HexOfBytes(new Uint8Array(1_000_000).fill(97))).toBe('cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0');
+  });
+  it('the JS fallback agrees with the native implementation on varied lengths', async () => {
+    for (const len of [0, 1, 55, 56, 63, 64, 65, 119, 120, 1000, 65537]) {
+      const bytes = bytesOf(len, len);
+      expect(sha256HexOfBytes(bytes)).toBe(await sha256Hex(bytes));
     }
+  });
+  it('hashes Blobs', async () => {
+    expect(await sha256Hex(new Blob([enc('abc')]))).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
   });
 });
