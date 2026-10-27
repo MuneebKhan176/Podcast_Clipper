@@ -20,7 +20,8 @@ const STATUS_TEXT = {
   [UploadState.PREPARING]: 'Preparing upload…',
   [UploadState.UPLOADING]: 'Uploading',
   [UploadState.PAUSED]: 'Paused',
-  [UploadState.COMPLETING]: 'Finishing up — verifying your file…',
+  [UploadState.COMPLETING]: 'Finishing up…',
+  [UploadState.VERIFYING]: 'Verifying that your file arrived intact…',
   [UploadState.COMPLETED]: 'Upload complete',
   [UploadState.ERROR]: 'Upload stopped',
   [UploadState.CANCELLED]: 'Upload cancelled',
@@ -40,7 +41,7 @@ export default function VideoUploader({ onCompleted, uploaderOptions }) {
   onCompletedRef.current = onCompleted;
 
   const state = snap?.state;
-  const busy = state === UploadState.PREPARING || state === UploadState.UPLOADING || state === UploadState.COMPLETING;
+  const busy = [UploadState.PREPARING, UploadState.UPLOADING, UploadState.COMPLETING, UploadState.VERIFYING].includes(state);
 
   const begin = useCallback((chosen) => {
     const uploader = new ChunkedUploader(chosen, {

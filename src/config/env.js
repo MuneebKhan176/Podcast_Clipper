@@ -27,6 +27,15 @@ function toBool(name, fallback) {
 }
 
 const nodeEnv = process.env.NODE_ENV || 'development';
+
+// ---- Integrity (see README "Integrity"): how stored bytes are proven to match the part hashes the client recorded.
+if (process.env.UPLOAD_SIGN_PART_CHECKSUM !== undefined) {
+  throw new Error('UPLOAD_SIGN_PART_CHECKSUM was replaced by UPLOAD_INTEGRITY_MODE=read-back|storage-checksum');
+}
+const integrityMode = process.env.UPLOAD_INTEGRITY_MODE || 'read-back';
+if (!['read-back', 'storage-checksum'].includes(integrityMode)) {
+  throw new Error('UPLOAD_INTEGRITY_MODE must be "read-back" or "storage-checksum"');
+}
 const isProduction = nodeEnv === 'production';
 
 const jwtSecret = required('JWT_SECRET');
@@ -120,9 +129,17 @@ module.exports = Object.freeze({
     initiatingStaleSeconds: toInt('UPLOAD_INITIATING_STALE_SECONDS', 300),
     byteCheckIntervalSeconds: toInt('UPLOAD_BYTE_CHECK_INTERVAL_SECONDS', 300),
     sweepIntervalSeconds: toInt('UPLOAD_SWEEP_INTERVAL_SECONDS', 300),
-    // Off by default: bind the part's SHA-256 into the signed URL so storage itself rejects altered bytes.
-    // Turn on only after `npm run check:storage` shows your storage enforces it.
-    signPartChecksum: toBool('UPLOAD_SIGN_PART_CHECKSUM', false),
+  },
+  integrity: {
+    // read-back (default): after completion the server streams the stored object back, hashes every part range and
+    //   compares it with the recorded hash. Needs no assumption about the storage service.
+    // storage-checksum: the SHA-256 is signed into each URL and storage must report it back; completion fails
+    //   closed otherwise. Refuses to start unless `npm run check:storage` recorded that storage does this.
+    mode: integrityMode,
+    verificationMaxAgeDays: toInt('STORAGE_VERIFICATION_MAX_AGE_DAYS', 30),
+    verifyBatch: toInt('INTEGRITY_VERIFY_BATCH', 2), // uploads read back per sweep (each is a full read of the file)
+    verifyingStaleSeconds: toInt('INTEGRITY_VERIFYING_STALE_SECONDS', 1800),
+    maxBackoffSeconds: toInt('INTEGRITY_MAX_BACKOFF_SECONDS', 3600),
   },
   retention: {
     deleteBatch: toInt('SOURCE_DELETE_BATCH', 20),

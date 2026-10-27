@@ -32,7 +32,8 @@ describe('stuck "completing" sessions', () => {
     assert.deepEqual(result, { recovered: 1, released: 0, expired: 0 });
     const done = await dbRow(up.id);
     assert.equal(done.status, 'completed');
-    assert.equal(done.content_digest, sha256Hex(range(1, 5).map((n) => sha256Hex(sliceOf(buf, n))).join('')));
+    assert.equal(done.integrity_state, 'pending', 'a recovered object is unproven until it is read back');
+    assert.equal(done.part_manifest_digest, sha256Hex(range(1, 5).map((n) => sha256Hex(sliceOf(buf, n))).join('')));
     assert.equal(suite.fakeS3.stats.complete, 0);
     assert.equal(md5(suite.fakeS3.objects.get(done.object_key).data), md5(buf), 'the object is untouched');
   });

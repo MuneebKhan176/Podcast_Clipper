@@ -2,6 +2,7 @@
 
 const uploadService = require('./uploadService');
 const sourceRetentionService = require('./sourceRetentionService');
+const integrityService = require('./integrityService');
 
 /**
  * One background pass over everything that can get stuck or accumulate. Every step is independent: a failure
@@ -13,6 +14,7 @@ async function runMaintenance() {
     stuckCompleting: () => uploadService.recoverStuckCompleting(),
     byteAudit: () => uploadService.enforceByteLimits(),
     idleSessions: () => uploadService.expireStaleUploads(),
+    integrity: () => integrityService.verifyCompletedUploads(),
     sourceDeletion: () => sourceRetentionService.deleteProcessedSources(),
   };
   const report = {};

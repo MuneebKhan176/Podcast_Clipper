@@ -36,6 +36,7 @@ const buildObjectKey = (userId, uploadId, filename) =>
 
 const encodeKey = (key) => key.split('/').map(encodeURIComponent).join('/');
 const hexToBase64 = (hex) => Buffer.from(hex, 'hex').toString('base64');
+const strictIntegrity = () => config.integrity.mode === 'storage-checksum';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function serialize(upload, live) {
@@ -53,8 +54,15 @@ function serialize(upload, live) {
   if (upload.status === 'completed') {
     out.sourceDeleted = upload.sourceState === 'deleted';
     if (!out.sourceDeleted) out.publicUrl = `${config.storage.publicUri}/${encodeKey(upload.objectKey)}`;
-    if (upload.contentDigest) out.contentDigest = upload.contentDigest;
+    // NOT a SHA-256 of the video: a hash of the concatenated part-hash strings (a composite fingerprint of the manifest).
+    if (upload.partManifestDigest) out.partManifestDigest = upload.partManifestDigest;
+    // The real SHA-256 of the stored file's bytes; present only once the server has read the file back.
+    if (upload.fileSha256) out.fileSha256 = upload.fileSha256;
   }
+  if (upload.status === 'completed' || upload.integrityState === 'failed') {
+    out.integrity = { state: upload.integrityState, method: upload.integrityMethod, verifiedAt: upload.integrityVerifiedAt };
+  }
+  if (upload.status === 'aborted' || upload.status === 'expired') out.endReason = upload.endReason;
   if (live) {
     out.completedParts = live.completed;
     out.partHashes = live.hashes; // lets the client prove a resumed file is the SAME file
@@ -89,7 +97,7 @@ async function getOwnedOrThrow(userId, id) {
  *   missing    - parts to (re)send
  *   violations - parts that are LARGER than allowed or outside 1..N: storage must never hold these
  */
-function inspectParts(upload, storedParts, manifest = {}) {
+function inspectParts(upload, storedParts, manifest = {}, { strict = false } = {}) {
   const byNumber = new Map(storedParts.map((p) => [p.partNumber, p]));
   const violations = storedParts
     .filter((p) =>
@@ -103,7 +111,13 @@ function inspectParts(upload, storedParts, manifest = {}) {
     const p = byNumber.get(n);
     const hash = manifest[n];
     const sizeOk = p && p.size === partLength(n, upload.sizeBytes, upload.partSizeBytes);
-    const checksumOk = !p?.checksumSha256 || !hash || p.checksumSha256 === hexToBase64(hash);
+    // strict (storage-checksum mode): a part counts ONLY if storage reported a SHA-256 and it equals the recorded hash,
+    // so a size match alone is never accepted as proof. Lenient (read-back mode): a size match is accepted here and the
+    // stored bytes are proven afterwards by the read-back verification, which gates processing; a checksum that storage
+    // DOES report and that contradicts the manifest is always rejected.
+    const checksumOk = strict
+      ? Boolean(hash) && p?.checksumSha256 === hexToBase64(hash)
+      : !p?.checksumSha256 || !hash || p.checksumSha256 === hexToBase64(hash);
     if (sizeOk && checksumOk) completed.push(n);
     else missing.push(n);
   }
@@ -138,7 +152,7 @@ async function liveState(upload) {
     throw err;
   }
   const manifest = await uploadRepository.getPartHashes(upload.id);
-  const { completed, violations } = inspectParts(upload, stored, manifest);
+  const { completed, violations } = inspectParts(upload, stored, manifest, { strict: strictIntegrity() });
   if (violations.length) await terminateForViolation(upload, violations);
   return { completed, hashes: Object.fromEntries(completed.filter((n) => manifest[n]).map((n) => [n, manifest[n]])) };
 }
@@ -257,7 +271,8 @@ async function signParts(userId, id, parts) {
 
   await uploadRepository.upsertPartHashes(upload.id, parts);
 
-  const { urlTtlSeconds, signPartChecksum } = config.upload;
+  const { urlTtlSeconds } = config.upload;
+  const strict = strictIntegrity();
   const signed = await viaStorage(() =>
     Promise.all(
       parts.map(async ({ partNumber, sha256 }) => ({
@@ -267,7 +282,7 @@ async function signParts(userId, id, parts) {
           uploadId: upload.storageUploadId,
           partNumber,
           contentLength: partLength(partNumber, upload.sizeBytes, upload.partSizeBytes),
-          sha256Hex: signPartChecksum ? sha256 : undefined,
+          sha256Hex: strict ? sha256 : undefined, // strict mode: storage itself rejects any other bytes
           expiresInSeconds: urlTtlSeconds,
         }),
       }))
@@ -314,7 +329,11 @@ async function complete(userId, id) {
   }
 }
 
-const digestOf = (upload, manifest) => {
+/**
+ * A COMPOSITE fingerprint of the part manifest: SHA-256 over the concatenated part-hash hex strings, in order.
+ * It is NOT the SHA-256 of the video. Use `fileSha256` (computed from the stored bytes) when a real file hash is needed.
+ */
+const partManifestDigestOf = (upload, manifest) => {
   const hashes = [];
   for (let n = 1; n <= upload.totalParts; n++) {
     if (!manifest[n]) return null;
@@ -335,8 +354,23 @@ async function finalize(upload) {
   }
 
   const manifest = await uploadRepository.getPartHashes(upload.id);
-  const { missing, violations } = inspectParts(upload, parts, manifest);
+  const strict = strictIntegrity();
+  const { missing, violations } = inspectParts(upload, parts, manifest, { strict });
   if (violations.length) await terminateForViolation(upload, violations);
+
+  if (strict) {
+    // Fail CLOSED: if storage does not report a SHA-256 for a part, a matching size proves nothing. Never complete on a guess.
+    const unreported = parts
+      .filter((p) => p.partNumber >= 1 && p.partNumber <= upload.totalParts && !p.checksumSha256)
+      .map((p) => p.partNumber);
+    if (unreported.length) {
+      console.error('Storage did not report SHA-256 checksums in storage-checksum mode', { uploadId: upload.id, parts: unreported });
+      throw new AppError(409, 'Storage did not report integrity checksums for this upload, so it cannot be proven intact. Please contact the operator.', {
+        reason: 'integrity_unverifiable',
+        parts: unreported,
+      });
+    }
+  }
 
   // A part without a recorded SHA-256 was never properly announced by the client: send it again.
   const unhashed = [];
@@ -364,7 +398,13 @@ async function finalize(upload) {
       reason: 'size_mismatch',
     });
   }
-  return { etag: head.etag || etag, digest: digestOf(upload, manifest) };
+  return {
+    etag: head.etag || etag,
+    digest: partManifestDigestOf(upload, manifest),
+    // strict: storage proved every part (checksum signed in + reported back + equal to the manifest). Otherwise the
+    // bytes are unproven until the read-back verification confirms them.
+    integrity: strict ? { state: 'verified', method: 'storage-checksum' } : { state: 'pending' },
+  };
 }
 
 /**
@@ -374,7 +414,7 @@ async function finalize(upload) {
 async function recoverFinishedObject(upload) {
   const head = await viaStorage(() => storage.headObject(upload.objectKey));
   if (head && head.size === upload.sizeBytes) {
-    return { etag: head.etag, digest: digestOf(upload, await uploadRepository.getPartHashes(upload.id)) };
+    return { etag: head.etag, digest: partManifestDigestOf(upload, await uploadRepository.getPartHashes(upload.id)) };
   }
   throw new AppError(409, 'The upload session no longer exists in storage. Please start again.', {
     reason: 'not_active',
@@ -460,7 +500,7 @@ async function recoverStuckCompleting() {
     try {
       const head = await storage.headObject(upload.objectKey);
       if (head && head.size === upload.sizeBytes) {
-        const digest = digestOf(upload, await uploadRepository.getPartHashes(upload.id));
+        const digest = partManifestDigestOf(upload, await uploadRepository.getPartHashes(upload.id));
         await uploadRepository.markCompleted(upload.id, { etag: head.etag, digest });
         result.recovered++;
         continue;

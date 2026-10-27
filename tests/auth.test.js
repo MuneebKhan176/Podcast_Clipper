@@ -215,7 +215,7 @@ describe('POST /api/auth/verify-email', () => {
     const { rows } = await pool.query(
       "SELECT table_name FROM information_schema.tables WHERE table_schema='public' ORDER BY 1"
     );
-    assert.deepEqual(rows.map((r) => r.table_name), ['pending_users', 'schema_migrations', 'upload_part_hashes', 'uploads', 'users']);
+    assert.deepEqual(rows.map((r) => r.table_name), ['pending_users', 'schema_migrations', 'storage_verifications', 'upload_part_hashes', 'uploads', 'users']);
   });
 
   it('cannot be replayed: a second verify with the same code fails', async () => {

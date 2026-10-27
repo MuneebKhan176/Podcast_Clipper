@@ -193,7 +193,7 @@ describe('presigned part URLs and the part-hash manifest', () => {
 });
 
 describe('uploading, resuming and completing', () => {
-  it('uploads all parts and assembles the exact bytes; records the integrity digest once', async () => {
+  it('uploads all parts and assembles the exact bytes; records the part-manifest digest once, UNVERIFIED until read back', async () => {
     const { agent } = await signUp('full@example.com');
     const buf = makeFile(45);
     const up = (await initiate(agent, buf).expect(201)).body.data.upload;
@@ -203,11 +203,15 @@ describe('uploading, resuming and completing', () => {
     assert.equal(done.status, 'completed');
     assert.match(done.publicUrl, /^https:\/\/pub-test\.r2\.dev\/uploads\/[0-9a-f-]+\/[0-9a-f-]+\/episode-1\.mp4$/);
     const expectedDigest = sha256Hex(range(1, 5).map((n) => sha256Hex(sliceOf(buf, n))).join(''));
-    assert.equal(done.contentDigest, expectedDigest);
+    assert.equal(done.partManifestDigest, expectedDigest);
+    assert.equal(done.contentDigest, undefined, 'the old, misleading name is gone');
+    assert.notEqual(done.partManifestDigest, sha256Hex(buf), 'the composite digest is NOT the SHA-256 of the video');
+    assert.equal(done.fileSha256, undefined, 'no whole-file hash is claimed before the bytes were read back');
+    assert.equal(done.integrity.state, 'pending', 'completed is not the same as verified');
 
     const row = await dbRow(up.id);
     assert.equal(md5(suite.fakeS3.objects.get(row.object_key).data), md5(buf), 'stored bytes identical to the source');
-    assert.equal(row.content_digest, expectedDigest);
+    assert.equal(row.part_manifest_digest, expectedDigest);
     assert.equal(suite.fakeS3.stats.complete, 1);
     assert.equal(suite.fakeS3.multiparts.size, 0);
   });

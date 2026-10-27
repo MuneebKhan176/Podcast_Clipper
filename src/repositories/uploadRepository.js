@@ -4,7 +4,8 @@ const { pool, withTransaction } = require('../config/db');
 
 const COLUMNS = `id, user_id, fingerprint, original_filename, content_type, size_bytes, part_size_bytes,
   total_parts, object_key, storage_upload_id, status, etag, created_at, updated_at, completed_at,
-  end_reason, content_digest, processing_state, outputs, outputs_verified_at, processed_at,
+  end_reason, part_manifest_digest, file_sha256, integrity_state, integrity_method, integrity_verified_at,
+  integrity_attempts, integrity_next_at, integrity_last_error, processing_state, outputs, outputs_verified_at, processed_at,
   source_state, source_deleted_at, delete_attempts, delete_next_at, delete_last_error`;
 
 const ACTIVE = `('initiating', 'uploading', 'completing')`;
@@ -30,7 +31,14 @@ function toUpload(row) {
     updatedAt: row.updated_at,
     completedAt: row.completed_at,
     endReason: row.end_reason,
-    contentDigest: row.content_digest,
+    partManifestDigest: row.part_manifest_digest, // composite of the part hashes; NOT a SHA-256 of the file
+    fileSha256: row.file_sha256, // real SHA-256 of the stored bytes (null until computed)
+    integrityState: row.integrity_state,
+    integrityMethod: row.integrity_method,
+    integrityVerifiedAt: row.integrity_verified_at,
+    integrityAttempts: row.integrity_attempts,
+    integrityNextAt: row.integrity_next_at,
+    integrityLastError: row.integrity_last_error,
     processingState: row.processing_state,
     outputs: row.outputs,
     outputsVerifiedAt: row.outputs_verified_at,
@@ -177,10 +185,19 @@ async function releaseClaim(id, executor = pool) {
   await executor.query(`UPDATE uploads SET status = 'uploading' WHERE id = $1 AND status = 'completing'`, [id]);
 }
 
-async function markCompleted(id, { etag, digest }, executor = pool) {
+/**
+ * `integrity` is { state: 'pending' } (a read-back must still confirm the bytes) or
+ * { state: 'verified', method: 'storage-checksum' } (storage itself proved every part).
+ */
+async function markCompleted(id, { etag, digest, integrity = { state: 'pending' } }, executor = pool) {
+  const verified = integrity.state === 'verified';
   return one(await executor.query(
-    `UPDATE uploads SET status = 'completed', etag = $2, content_digest = $3, completed_at = now()
-      WHERE id = $1 AND status = 'completing' RETURNING ${COLUMNS}`, [id, etag, digest ?? null]));
+    `UPDATE uploads
+        SET status = 'completed', etag = $2, part_manifest_digest = $3, completed_at = now(),
+            integrity_state = $4, integrity_method = $5,
+            integrity_verified_at = CASE WHEN $4 = 'verified' THEN now() ELSE NULL END
+      WHERE id = $1 AND status = 'completing' RETURNING ${COLUMNS}`,
+    [id, etag, digest ?? null, verified ? 'verified' : 'pending', verified ? integrity.method : null]));
 }
 
 /** Ends a live session (aborted / expired) and records why. Null if it was not in one of `from`. */
@@ -294,7 +311,85 @@ async function recoverStuckDeleting(staleSeconds, executor = pool) {
   return res.rowCount;
 }
 
+// ------------------------------------------------------------------ integrity verification
+
+/** Atomically claims completed-but-unverified uploads; SKIP LOCKED means two sweeps never verify the same one. */
+async function claimForVerification(limit, executor = pool) {
+  const { rows } = await executor.query(
+    `UPDATE uploads SET integrity_state = 'verifying', integrity_attempts = integrity_attempts + 1
+      WHERE id IN (
+        SELECT id FROM uploads
+         WHERE status = 'completed' AND integrity_state = 'pending' AND source_state <> 'deleted'
+           AND (integrity_next_at IS NULL OR integrity_next_at <= now())
+         ORDER BY integrity_next_at NULLS FIRST, completed_at LIMIT $1 FOR UPDATE SKIP LOCKED)
+      RETURNING ${COLUMNS}`, [limit]);
+  return rows.map(toUpload);
+}
+
+async function markVerified(id, { method, fileSha256 }, executor = pool) {
+  return one(await executor.query(
+    `UPDATE uploads SET integrity_state = 'verified', integrity_method = $2, file_sha256 = $3,
+            integrity_verified_at = now(), integrity_last_error = NULL
+      WHERE id = $1 AND integrity_state = 'verifying' RETURNING ${COLUMNS}`, [id, method, fileSha256]));
+}
+
+/** The stored bytes do NOT match what the client attested: the copy is discarded and the quota freed. */
+async function markIntegrityFailed(id, message, executor = pool) {
+  return one(await executor.query(
+    `UPDATE uploads SET status = 'expired', end_reason = 'integrity_failed', integrity_state = 'failed',
+            integrity_last_error = $2
+      WHERE id = $1 AND integrity_state = 'verifying' RETURNING ${COLUMNS}`, [id, String(message).slice(0, 500)]));
+}
+
+async function markUnverifiable(id, message, executor = pool) {
+  await executor.query(
+    `UPDATE uploads SET integrity_state = 'unverifiable', integrity_last_error = $2
+      WHERE id = $1 AND integrity_state = 'verifying'`, [id, String(message).slice(0, 500)]);
+}
+
+async function scheduleVerificationRetry(id, error, backoffSeconds, executor = pool) {
+  await executor.query(
+    `UPDATE uploads SET integrity_state = 'pending', integrity_last_error = $2,
+            integrity_next_at = now() + make_interval(secs => $3)
+      WHERE id = $1 AND integrity_state = 'verifying'`, [id, String(error).slice(0, 500), backoffSeconds]);
+}
+
+/** A verifier that died mid-read leaves rows in 'verifying': put them back in the queue. */
+async function recoverStuckVerifying(staleSeconds, executor = pool) {
+  const res = await executor.query(
+    `UPDATE uploads SET integrity_state = 'pending', integrity_next_at = NULL
+      WHERE status = 'completed' AND integrity_state = 'verifying'
+        AND updated_at < now() - make_interval(secs => $1)`, [staleSeconds]);
+  return res.rowCount;
+}
+
+async function setFileSha256(id, sha256, executor = pool) {
+  await executor.query('UPDATE uploads SET file_sha256 = $2 WHERE id = $1', [id, sha256]);
+}
+
+// ------------------------------------------------------------------ what check:storage proved
+
+async function upsertStorageVerification(v, executor = pool) {
+  await executor.query(
+    `INSERT INTO storage_verifications (account_id, bucket, endpoint, length_enforced, checksum_enforced, cors_ok, details)
+     VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+     ON CONFLICT (account_id, bucket, endpoint) DO UPDATE SET
+       length_enforced = EXCLUDED.length_enforced, checksum_enforced = EXCLUDED.checksum_enforced,
+       cors_ok = EXCLUDED.cors_ok, details = EXCLUDED.details, verified_at = now()`,
+    [v.accountId, v.bucket, v.endpoint, v.lengthEnforced, v.checksumEnforced, v.corsOk ?? null, JSON.stringify(v.details ?? {})]);
+}
+
+async function getStorageVerification({ accountId, bucket, endpoint }, executor = pool) {
+  const { rows } = await executor.query(
+    `SELECT length_enforced, checksum_enforced, cors_ok, verified_at FROM storage_verifications
+      WHERE account_id = $1 AND bucket = $2 AND endpoint = $3`, [accountId, bucket, endpoint]);
+  const r = rows[0];
+  return r ? { lengthEnforced: r.length_enforced, checksumEnforced: r.checksum_enforced, corsOk: r.cors_ok, verifiedAt: r.verified_at } : null;
+}
+
 module.exports = {
+  claimForVerification, markVerified, markIntegrityFailed, markUnverifiable, scheduleVerificationRetry,
+  recoverStuckVerifying, setFileSha256, upsertStorageVerification, getStorageVerification,
   reserveSession, activateReserved, deleteReservation, deleteStaleInitiating,
   findOwned, findById, listByUser, touch,
   upsertPartHashes, getPartHashes,

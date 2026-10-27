@@ -15,6 +15,7 @@ const retention = () => require('../src/services/sourceRetentionService');
 async function completedUpload(email, n = 1) {
   const { agent } = await H.signUp(suite, email);
   const up = await H.uploadFully(suite, agent, makeFile(45, n), n);
+  await H.verifyAll(); // a source is only processed once its bytes were independently verified
   return { agent, up, row: await dbRow(up.id) };
 }
 const putOutput = (id, name = 'clip-1.mp4', bytes = 30) => {

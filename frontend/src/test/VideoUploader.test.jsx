@@ -15,6 +15,7 @@ const partBlob = (n) => video().slice((n - 1) * 10, Math.min(n * 10, 45));
 function createWorld({ stored = [] } = {}) {
   const world = {
     stored: new Set(stored), hashes: new Map(), puts: [], aborts: 0, failures: {}, gate: null, api: null, putPart: null,
+    verifyScript: null, // when set, the server reports 'pending' after assembling and then these getUpload answers
   };
   world.api = {
     initiate: async () => {
@@ -37,8 +38,12 @@ function createWorld({ stored = [] } = {}) {
     complete: async () => {
       const missing = [1, 2, 3, 4, 5].filter((n) => !world.stored.has(n));
       if (missing.length) throw new ApiError(409, 'incomplete', { reason: 'incomplete', missingParts: missing });
-      return { id: 'up-1', status: 'completed', publicUrl: 'https://pub.test/talk.mp4' };
+      return {
+        id: 'up-1', status: 'completed', publicUrl: 'https://pub.test/talk.mp4',
+        ...(world.verifyScript ? { integrity: { state: 'pending' } } : {}),
+      };
     },
+    getUpload: async () => ({ id: 'up-1', publicUrl: 'https://pub.test/talk.mp4', ...(world.verifyScript.shift() ?? { status: 'completed', integrity: { state: 'verified' } }) }),
     abort: async () => { world.aborts++; },
   };
   world.putPart = async (url, blob, { signal, onProgress }) => {
@@ -56,7 +61,7 @@ function createWorld({ stored = [] } = {}) {
 
 const opts = (world, extra = {}) => ({
   api: world.api, putPart: world.putPart, sleep: async () => {}, waitForOnline: async () => {},
-  random: () => 1, baseDelayMs: 1, maxAttempts: 2, concurrency: 1, probeStorage: async () => false, ...extra,
+  random: () => 1, baseDelayMs: 1, maxAttempts: 2, concurrency: 1, probeStorage: async () => false, verifyPollMs: 1, ...extra,
 });
 const pick = (file) => userEvent.upload(screen.getByLabelText('Video file'), file);
 
@@ -145,6 +150,44 @@ describe('VideoUploader', () => {
     expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '44');
   });
 
+  it('shows "Verifying…" after the last part, and reports success only once the server proved the file intact', async () => {
+    const world = createWorld();
+    world.verifyScript = [{ status: 'completed', integrity: { state: 'pending' } }, { status: 'completed', integrity: { state: 'verifying' } }];
+    let release;
+    const hold = new Promise((r) => { release = r; });
+    let sleeps = 0;
+    const sleep = async () => { if (++sleeps === 2) await hold; }; // the verification takes a while
+    const onCompleted = vi.fn();
+    render(<VideoUploader uploaderOptions={opts(world, { sleep })} onCompleted={onCompleted} />);
+    await pick(video());
+
+    expect(await screen.findByText(/Verifying that your file arrived intact/, { selector: '.uploader-status' })).toBeInTheDocument();
+    expect(screen.queryByText(/Upload complete/)).not.toBeInTheDocument();
+    expect(onCompleted).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument(); // the file is already uploaded
+
+    release();
+    expect(await screen.findByText(/Upload complete/)).toBeInTheDocument();
+    expect(onCompleted).toHaveBeenCalledWith(expect.objectContaining({ integrity: { state: 'verified' } }));
+  });
+
+  it('a failed verification is shown as an error and Resume upload sends the file again', async () => {
+    const world = createWorld();
+    world.verifyScript = [{ status: 'expired', integrity: { state: 'failed' } }];
+    const onCompleted = vi.fn();
+    render(<VideoUploader uploaderOptions={opts(world)} onCompleted={onCompleted} />);
+    await pick(video());
+
+    expect(await screen.findByText('Upload stopped')).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(/did not match your file, so it was discarded/);
+    expect(onCompleted).not.toHaveBeenCalled();
+
+    world.stored.clear(); world.hashes.clear(); world.puts.length = 0; world.verifyScript = null; // the server dropped the bad copy
+    await userEvent.click(screen.getByRole('button', { name: 'Resume upload' }));
+    expect(await screen.findByText(/Upload complete/)).toBeInTheDocument();
+    expect(world.puts.sort()).toEqual([1, 2, 3, 4, 5]);
+  });
+
   it('pause and resume buttons control the upload', async () => {
     const world = createWorld();
     let release;
@@ -223,6 +266,19 @@ describe('dashboard upload list', () => {
     expect(screen.getByText('5.0 GB')).toBeInTheDocument();
     expect(screen.getByText('Uploaded')).toBeInTheDocument();
     expect(screen.getByText(/choose the same file again to resume/)).toBeInTheDocument();
+  });
+
+  it('never shows an unverified upload as simply "Uploaded"', async () => {
+    renderDashboard(ok({ uploads: [
+      { id: 'a', filename: 'verified.mp4', sizeBytes: 1024, status: 'completed', integrity: { state: 'verified' } },
+      { id: 'b', filename: 'checking.mp4', sizeBytes: 1024, status: 'completed', integrity: { state: 'pending' } },
+      { id: 'c', filename: 'reading.mp4', sizeBytes: 1024, status: 'completed', integrity: { state: 'verifying' } },
+      { id: 'd', filename: 'legacy.mp4', sizeBytes: 1024, status: 'completed', integrity: { state: 'unverifiable' } },
+    ] }));
+    await screen.findByText('verified.mp4');
+    expect(screen.getAllByText('Uploaded')).toHaveLength(1);
+    expect(screen.getAllByText('Verifying…')).toHaveLength(2);
+    expect(screen.getByText('Uploaded (not verified)')).toBeInTheDocument();
   });
 
   it('shows an empty state, and a soft message (not a crash) if the list cannot be loaded', async () => {

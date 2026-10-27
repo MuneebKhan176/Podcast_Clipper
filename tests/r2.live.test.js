@@ -89,7 +89,7 @@ describe(`real-storage failure and abuse cases (${MODE || 'skipped'})`, { skip: 
     }
     const done = (await api(agent).post(`/api/uploads/${up.id}/complete`).expect(200)).body.data.upload;
     assert.equal(done.status, 'completed');
-    assert.match(done.contentDigest, /^[0-9a-f]{64}$/);
+    assert.match(done.partManifestDigest, /^[0-9a-f]{64}$/);
   });
 
   it('expired URLs are refused', async () => {
@@ -140,6 +140,7 @@ describe(`real-storage failure and abuse cases (${MODE || 'skipped'})`, { skip: 
     await s3.send(new aws.PutObjectCommand({ Bucket: process.env.BUCKET_NAME, Key: outKey, Body: Buffer.alloc(2048, 1) }));
 
     const retention = require('../src/services/sourceRetentionService');
+    await require('./helpers/uploadHarness').verifyAll(); // read the REAL stored object back and prove it
     await retention.recordProcessingSuccess(up.id, [{ key: outKey, sizeBytes: 2048 }]);
     assert.equal((await retention.deleteProcessedSources()).deleted, 1);
 

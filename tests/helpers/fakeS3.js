@@ -21,6 +21,8 @@ class FakeS3 {
     this.objects = new Map(); // key -> { data, etag }
     this.lifecycle = null; // last lifecycle XML received
     this.cors = null; // { origins: [...] }  (null = no CORS rule configured, like a fresh R2 bucket)
+    this.enforceChecksums = true; // false = storage ignores a signed SHA-256 (like a service that does not support it)
+    this.reportChecksums = true; // false = ListParts omits per-part SHA-256 (like a service that does not return them)
     this.enforceSignatures = true; // false = lenient storage that ignores signed headers (to test our 2nd layer)
     this.clockSkewSeconds = 0; // pretend time has passed (expired URL tests)
     this.stats = this.freshStats();
@@ -28,12 +30,12 @@ class FakeS3 {
   }
 
   freshStats() {
-    return { create: 0, putPart: 0, list: 0, complete: 0, abort: 0, head: 0, delete: 0, rejected: 0 };
+    return { create: 0, putPart: 0, list: 0, complete: 0, abort: 0, head: 0, delete: 0, getObject: 0, rejected: 0 };
   }
   resetStats() { this.stats = this.freshStats(); }
   reset() {
     this.multiparts.clear(); this.objects.clear(); this.faults = []; this.lifecycle = null;
-    this.cors = null; this.enforceSignatures = true; this.clockSkewSeconds = 0; this.resetStats();
+    this.cors = null; this.enforceSignatures = true; this.enforceChecksums = true; this.reportChecksums = true; this.clockSkewSeconds = 0; this.resetStats();
   }
 
   /** Make the next `count` calls of `op` fail with an HTTP status (Infinity = until clearFaults). */
@@ -47,6 +49,7 @@ class FakeS3 {
     const buf = Buffer.from(data);
     this.multiparts.get(uploadId).parts.set(partNumber, { etag: `"${md5(buf)}"`, data: buf });
   }
+  corruptObject(key, offset) { const o = this.objects.get(key); o.data[offset] ^= 0xff; }
   storedBytes(uploadId) { return [...this.multiparts.get(uploadId).parts.values()].reduce((s, p) => s + p.data.length, 0); }
   /** As if storage finished a "complete" whose answer never reached us (crash / network). */
   finishBehindTheScenes(uploadId) {
@@ -177,7 +180,7 @@ class FakeS3 {
       const mp = this.multiparts.get(uploadId);
       if (!mp) return this.error(res, 404, 'NoSuchUpload', 'The specified upload does not exist.');
       const claimed = q.get('x-amz-checksum-sha256');
-      if (claimed && crypto.createHash('sha256').update(body).digest('base64') !== claimed) {
+      if (claimed && this.enforceChecksums && crypto.createHash('sha256').update(body).digest('base64') !== claimed) {
         return this.error(res, 400, 'BadDigest', 'The SHA-256 you specified did not match the calculated checksum.');
       }
       const etag = `"${md5(body)}"`;
@@ -207,7 +210,7 @@ class FakeS3 {
       const truncated = all.length > page.length;
       const next = page.length ? page[page.length - 1][0] : marker;
       const partsXml = page
-        .map(([n, p]) => `<Part><PartNumber>${n}</PartNumber><LastModified>${new Date().toISOString()}</LastModified><ETag>${xmlEscape(p.etag)}</ETag><Size>${p.data.length}</Size>${p.checksum ? `<ChecksumSHA256>${p.checksum}</ChecksumSHA256>` : ''}</Part>`)
+        .map(([n, p]) => `<Part><PartNumber>${n}</PartNumber><LastModified>${new Date().toISOString()}</LastModified><ETag>${xmlEscape(p.etag)}</ETag><Size>${p.data.length}</Size>${p.checksum && this.reportChecksums ? `<ChecksumSHA256>${p.checksum}</ChecksumSHA256>` : ''}</Part>`)
         .join('');
       return this.send(res, 200, `<?xml version="1.0"?><ListPartsResult><Bucket>${bucket}</Bucket><Key>${xmlEscape(key)}</Key><UploadId>${uploadId}</UploadId><PartNumberMarker>${marker}</PartNumberMarker><NextPartNumberMarker>${next}</NextPartNumberMarker><MaxParts>${max}</MaxParts><IsTruncated>${truncated}</IsTruncated>${partsXml}</ListPartsResult>`);
     }
@@ -252,6 +255,20 @@ class FakeS3 {
       if (f) return this.error(res, f, 'InternalError', 'injected');
       this.objects.delete(key);
       return this.send(res, 204);
+    }
+
+    // ---- GetObject (supports Range, which is how the server reads the stored file back to verify it)
+    if (req.method === 'GET' && key && !uploadId) {
+      this.stats.getObject++;
+      const f = this.consumeFault('getObject');
+      if (f) return this.error(res, f, 'InternalError', 'injected');
+      const obj = this.objects.get(key);
+      if (!obj) return this.error(res, 404, 'NoSuchKey', 'The specified key does not exist.');
+      const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range || '');
+      const [from, to] = range ? [Number(range[1]), Math.min(Number(range[2]), obj.data.length - 1)] : [0, obj.data.length - 1];
+      const slice = obj.data.subarray(from, to + 1);
+      res.writeHead(range ? 206 : 200, { 'Content-Length': slice.length, 'Content-Range': `bytes ${from}-${to}/${obj.data.length}`, ETag: obj.etag, 'Content-Type': 'application/octet-stream' });
+      return res.end(slice);
     }
 
     // ---- HeadObject

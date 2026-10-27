@@ -6,7 +6,7 @@ const { bootstrapWithStorage } = require('./helpers');
 const { buildLifecycleRules, SOURCE_PREFIX, OUTPUT_PREFIX } = require('../src/utils/storageLayout');
 
 let ctx;
-before(async () => { ctx = await bootstrapWithStorage(); });
+before(async () => { ctx = await bootstrapWithStorage(); await ctx.runMigrations(); });
 beforeEach(() => { ctx.fakeS3.reset(); ctx.fakeS3.cors = { origins: [ctx.origin], methods: ['PUT'] }; });
 after(async () => { await ctx.pool.end(); await ctx.fakeS3.stop(); });
 
@@ -19,7 +19,8 @@ describe('npm run check:storage', () => {
     ctx.fakeS3.clockSkewSeconds = 5; // so the 1-second-lifetime probe is already expired when it is used
     const results = await run();
     for (const r of required(results)) assert.ok(r.ok, `${r.name}: ${r.detail}`);
-    assert.ok(find(results, 'SHA-256').ok, 'storage that verifies signed checksums is detected');
+    assert.ok(find(results, 'REJECTS bytes').ok, 'storage that rejects a mismatching signed SHA-256 is detected');
+    assert.ok(find(results, 'REPORTS the SHA-256').ok, 'storage that reports part checksums is detected');
     assert.equal(ctx.fakeS3.multiparts.size, 0, 'the test upload was aborted');
   });
 
@@ -57,9 +58,13 @@ describe('npm run check:storage', () => {
     assert.match(results[0].fix, /CLOUD_ACCOUNT_ID.*ACCESS_KEY_ID/);
   });
 
-  it('an optional checksum check that does not apply is a NOTE, not a failure', async () => {
+  it('the checksum probes are informational (a NOTE), never a hard failure', async () => {
+    ctx.fakeS3.enforceChecksums = false;
+    ctx.fakeS3.clockSkewSeconds = 5; // so the short-lived expiry probe is already expired
     const results = await run();
-    assert.equal(find(results, 'SHA-256').severity, 'info');
+    assert.equal(find(results, 'REJECTS bytes').ok, false);
+    assert.equal(find(results, 'REJECTS bytes').severity, 'info');
+    for (const r of required(results)) assert.ok(r.ok, r.name);
   });
 });
 

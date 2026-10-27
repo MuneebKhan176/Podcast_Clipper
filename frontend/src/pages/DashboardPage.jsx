@@ -90,7 +90,13 @@ export default function DashboardPage() {
                     <span className="uploader-meta">{formatBytes(u.sizeBytes)}</span>
                   </span>
                   {u.status === 'completed' ? (
-                    <span className="badge ok">Uploaded</span>
+                    u.integrity?.state === 'pending' || u.integrity?.state === 'verifying' ? (
+                      <span className="badge">Verifying…</span>
+                    ) : u.integrity?.state === 'unverifiable' ? (
+                      <span className="badge">Uploaded (not verified)</span>
+                    ) : (
+                      <span className="badge ok">Uploaded</span>
+                    )
                   ) : (
                     <span className="uploader-meta">Unfinished — choose the same file again to resume</span>
                   )}

@@ -5,6 +5,7 @@ const uploadRepository = require('../repositories/uploadRepository');
 const storage = require('./storageService');
 const { AppError } = require('../utils/errors');
 const { SOURCE_PREFIX } = require('../utils/storageLayout');
+const integrityService = require('./integrityService');
 
 // ---------------------------------------------------------------------------------------------
 // Source retention. The raw upload is large and, once the processing pipeline has produced and VERIFIED
@@ -26,6 +27,8 @@ async function setProcessingState(uploadId, state) {
   if (!PROCESSING_STATES.includes(state)) {
     throw new RangeError(`state must be one of ${PROCESSING_STATES.join(', ')} (success goes through recordProcessingSuccess)`);
   }
+  // 'queued' / 'processing' consume the bytes: they must be independently verified first (the database enforces it too).
+  if (state !== 'failed') await integrityService.assertSourceVerified(uploadId);
   const row = await uploadRepository.setProcessingState(uploadId, state);
   if (!row) throw new AppError(409, 'Upload not found, not completed, or already processed', { reason: 'not_updatable' });
   return row;
@@ -37,6 +40,7 @@ async function recordProcessingSuccess(uploadId, outputs) {
   if (!upload || upload.status !== 'completed') {
     throw new AppError(409, 'Upload not found or not completed', { reason: 'not_updatable' });
   }
+  await integrityService.assertSourceVerified(uploadId); // outputs derived from unverified bytes prove nothing
   if (!Array.isArray(outputs) || outputs.length === 0) {
     throw new AppError(400, 'At least one verified output is required before the source can be deleted', { reason: 'no_outputs' });
   }

@@ -10,12 +10,17 @@ export const UploadState = Object.freeze({
   UPLOADING: 'uploading',
   PAUSED: 'paused',
   COMPLETING: 'completing', // all parts sent; server verifies and assembles the file
+  VERIFYING: 'verifying', // assembled; the server is reading the stored file back to prove it is intact
   COMPLETED: 'completed',
   ERROR: 'error', // gave up after retries; call start() to resume from the checkpoint
   CANCELLED: 'cancelled',
 });
 
-const ACTIVE = new Set([UploadState.PREPARING, UploadState.UPLOADING, UploadState.COMPLETING]);
+const ACTIVE = new Set([UploadState.PREPARING, UploadState.UPLOADING, UploadState.COMPLETING, UploadState.VERIFYING]);
+
+// A completed upload is only trustworthy once the server proved its bytes. Servers that predate verification send no
+// `integrity` block, which is treated as "nothing to wait for".
+const needsVerification = (upload) => ['pending', 'verifying'].includes(upload?.integrity?.state);
 
 export class UploadFailedError extends Error {
   constructor(message, { fatal = false, cause } = {}) {
@@ -106,6 +111,9 @@ export class ChunkedUploader {
     this.maxAttempts = options.maxAttempts ?? 6;
     this.firstContactAttempts = options.firstContactAttempts ?? 4; // tries before blaming the setup, not the network
     this.giveUpAfterMs = options.giveUpAfterMs ?? 6 * 60 * 60 * 1000; // continuous outage with zero progress
+    this.verifyPollMs = options.verifyPollMs ?? 2000;
+    this.maxVerifyPollMs = options.maxVerifyPollMs ?? 10000;
+    this.verifyTimeoutMs = options.verifyTimeoutMs ?? 30 * 60 * 1000; // after this, stop waiting (it keeps verifying server-side)
     this.baseDelayMs = options.baseDelayMs ?? 1000;
     this.maxDelayMs = options.maxDelayMs ?? 15000;
     this.signBatchSize = options.signBatchSize ?? 6;
@@ -243,9 +251,8 @@ export class ChunkedUploader {
 
     if (upload.status === 'completed') {
       this.completedParts = new Set(this._allParts());
-      this.result = upload;
-      this.notice = '';
-      this._setState(UploadState.COMPLETED);
+      this.result = needsVerification(upload) ? await this._awaitIntegrity(upload, signal) : upload;
+      this._finishCompleted();
       return;
     }
 
@@ -264,9 +271,9 @@ export class ChunkedUploader {
       const outcome = await this._complete(signal);
       if (outcome.done) {
         this.completedParts = new Set(this._allParts());
-        this.result = outcome.upload;
-        this.notice = '';
-        this._setState(UploadState.COMPLETED);
+        // Assembled is not the same as intact: wait until the server has proven the stored bytes.
+        this.result = needsVerification(outcome.upload) ? await this._awaitIntegrity(outcome.upload, signal) : outcome.upload;
+        this._finishCompleted();
         return;
       }
       // The server found parts missing or damaged: forget them and send them again.
@@ -511,6 +518,44 @@ export class ChunkedUploader {
       }
     }
     throw new UploadFailedError('The server is taking too long to finalize the upload. Please try again.');
+  }
+
+  _finishCompleted() {
+    if (!needsVerification(this.result)) this.notice = ''; // else keep the "still verifying" note
+    this._setState(UploadState.COMPLETED);
+  }
+
+  /**
+   * The server reads the assembled file back and compares every part with the hash recorded at upload time. This
+   * waits for that verdict (polling with a gentle backoff; network trouble is waited out like everywhere else).
+   *   verified / unverifiable -> done
+   *   failed                  -> the stored copy did NOT match and was discarded; an error, and Resume uploads it again
+   *   still running after verifyTimeoutMs -> stop waiting, but say so (the server keeps verifying)
+   */
+  async _awaitIntegrity(upload, signal) {
+    this._setState(UploadState.VERIFYING);
+    this.notice = 'Verifying that your file arrived intact…';
+    this._emit();
+    const startedAt = this.now();
+    let delay = this.verifyPollMs;
+    for (;;) {
+      await this.sleep(delay, signal);
+      this._throwIfStopped(signal);
+      const fresh = await this._withRetry(() => this.api.getUpload(upload.id, signal), signal);
+      const state = fresh.integrity?.state;
+      if (state === 'failed' || fresh.status === 'expired') {
+        throw new UploadFailedError(
+          'The copy that arrived did not match your file, so it was discarded. Press Resume to upload it again.',
+          { fatal: true }
+        );
+      }
+      if (!needsVerification(fresh)) return fresh;
+      if (this.now() - startedAt > this.verifyTimeoutMs) {
+        this.notice = 'Your file is uploaded. Integrity verification is still running on the server.';
+        return fresh;
+      }
+      delay = Math.min(this.maxVerifyPollMs, Math.ceil(delay * 1.5));
+    }
   }
 
   /** Server calls (initiate / sign / complete): same patient policy, but fail fast if the API was never reachable. */

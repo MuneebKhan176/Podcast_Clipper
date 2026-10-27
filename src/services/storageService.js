@@ -9,6 +9,7 @@ const {
   AbortMultipartUploadCommand,
   HeadObjectCommand,
   DeleteObjectCommand,
+  GetObjectCommand,
   PutBucketLifecycleConfigurationCommand,
 } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
@@ -117,6 +118,17 @@ async function headObject(key) {
   }
 }
 
+const isNoSuchKey = (err) => err?.name === 'NoSuchKey' || err?.Code === 'NoSuchKey';
+
+/**
+ * Streams bytes [start, end] (inclusive) of a stored object. Used to read the assembled file back and prove it is
+ * byte-for-byte what the client attested. Returns a Node Readable.
+ */
+async function getObjectRange({ key, start, end }) {
+  const res = await client.send(new GetObjectCommand({ Bucket, Key: key, Range: `bytes=${start}-${end}` }));
+  return res.Body;
+}
+
 /** Idempotent: deleting a key that does not exist succeeds (S3 semantics). */
 async function deleteObject(key) {
   await client.send(new DeleteObjectCommand({ Bucket, Key: key }));
@@ -130,6 +142,8 @@ async function putLifecycleRules(rules) {
 }
 
 module.exports = {
+  getObjectRange,
+  isNoSuchKey,
   deleteObject,
   putLifecycleRules,
   createMultipartUpload,

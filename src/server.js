@@ -5,10 +5,22 @@ const config = require('./config/env');
 const { pool } = require('./config/db');
 const pendingUserRepository = require('./repositories/pendingUserRepository');
 const { runMaintenance } = require('./services/uploadMaintenance');
+const { assertIntegrityModeAllowed } = require('./services/integrityService');
 
-const server = app.listen(config.port, () => {
-  console.log(`API listening on port ${config.port} (${config.nodeEnv})`);
-});
+// Refuse to start in the strict integrity mode unless storage was verified (fail closed).
+let server;
+assertIntegrityModeAllowed()
+  .then((info) => {
+    console.log(`Upload integrity mode: ${info.mode}`);
+    startHousekeeping();
+    server = app.listen(config.port, () => {
+      console.log(`API listening on port ${config.port} (${config.nodeEnv})`);
+    });
+  })
+  .catch((err) => {
+    console.error(err.message);
+    process.exit(1);
+  });
 
 // Housekeeping: expired registrations, and every upload sweep (stale reservations, stuck finalizations,
 // byte audit, idle sessions, source deletions with retries).
@@ -23,13 +35,17 @@ const runHousekeeping = async () => {
   const noteworthy = Object.entries(report).filter(([, v]) => v && typeof v === 'object' ? Object.values(v).some(Boolean) : v);
   if (noteworthy.length) console.log('Upload maintenance:', JSON.stringify(Object.fromEntries(noteworthy)));
 };
-const cleanupTimer = setInterval(runHousekeeping, config.upload.sweepIntervalSeconds * 1000);
-cleanupTimer.unref();
-runHousekeeping(); // also once at startup, so a crash-restart immediately recovers stuck sessions
+let cleanupTimer;
+const startHousekeeping = () => {
+  cleanupTimer = setInterval(runHousekeeping, config.upload.sweepIntervalSeconds * 1000);
+  cleanupTimer.unref();
+  runHousekeeping(); // also once at startup, so a crash-restart immediately recovers stuck sessions
+};
 
 function shutdown(signal) {
   console.log(`${signal} received, shutting down`);
   clearInterval(cleanupTimer);
+  if (!server) process.exit(0);
   server.close(async () => {
     await pool.end().catch(() => {});
     process.exit(0);
@@ -38,5 +54,3 @@ function shutdown(signal) {
 }
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
-
-

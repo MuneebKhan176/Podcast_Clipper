@@ -101,6 +101,18 @@ async function uploadFully(suite, agent, buf, n = 1) {
   return res.body.data.upload;
 }
 
+/** Runs the independent read-back verification (what the background sweep does) until nothing is left to verify. */
+async function verifyAll() {
+  const integrity = require('../../src/services/integrityService');
+  const total = { verified: 0, failed: 0, retried: 0, unverifiable: 0, requeued: 0 };
+  for (let i = 0; i < 20; i++) {
+    const r = await integrity.verifyCompletedUploads();
+    for (const k of Object.keys(total)) total[k] += r[k];
+    if (r.verified + r.failed + r.retried + r.unverifiable === 0) break;
+  }
+  return total;
+}
+
 const dbRow = async (suite, id) => (await suite.pool.query('SELECT * FROM uploads WHERE id = $1', [id])).rows[0];
 
 // The updated_at trigger rewrites the column on every UPDATE, so disable it while faking an old timestamp.
@@ -112,5 +124,5 @@ const backdate = (suite, id, interval, column = 'updated_at') =>
 
 module.exports = {
   PART, sha256Hex, fingerprint, range, makeFile, sliceOf, setupSuite, signUp, api, initiateBody, initiate,
-  signBody, sign, putParts, putPartsOk, uploadFully, dbRow, backdate,
+  signBody, sign, putParts, putPartsOk, uploadFully, verifyAll, dbRow, backdate,
 };

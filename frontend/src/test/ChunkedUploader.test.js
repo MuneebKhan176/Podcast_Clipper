@@ -21,6 +21,8 @@ async function createWorld({ size = 45, partSize = 10, stored = [], status = 'up
     active: 0, peakActive: 0,
     putFailures: {}, down: false, gate: null,
     completeScript: [], initiateFailures: [], signFailures: [], notices: [],
+    completeIntegrity: undefined, // 'pending' => the server verifies after assembling
+    verifyScript: [], getFailures: [], getCalls: 0, initiateIntegrity: undefined,
     expiresInMs: 900_000,
   };
   for (const n of stored) {
@@ -37,6 +39,7 @@ async function createWorld({ size = 45, partSize = 10, stored = [], status = 'up
       return {
         upload: {
           id: 'up-1', status: world.status, sizeBytes: size, partSizeBytes: partSize, totalParts, completedParts,
+          ...(world.initiateIntegrity ? { integrity: { state: world.initiateIntegrity } } : {}),
           partHashes: Object.fromEntries(completedParts.filter((n) => world.hashes.has(n)).map((n) => [n, world.hashes.get(n)])),
         },
       };
@@ -59,7 +62,16 @@ async function createWorld({ size = 45, partSize = 10, stored = [], status = 'up
       for (let n = 1; n <= totalParts; n++) if (!world.stored.has(n) || !world.hashes.has(n)) missing.push(n);
       if (missing.length) throw new ApiError(409, 'Upload is incomplete', { reason: 'incomplete', missingParts: missing });
       world.status = 'completed';
-      return { id: 'up-1', status: 'completed', publicUrl: 'https://pub.test/video.mp4' };
+      return {
+        id: 'up-1', status: 'completed', publicUrl: 'https://pub.test/video.mp4',
+        ...(world.completeIntegrity ? { integrity: { state: world.completeIntegrity } } : {}),
+      };
+    },
+    getUpload: async () => {
+      world.getCalls++;
+      if (world.getFailures.length) throw world.getFailures.shift();
+      const next = world.verifyScript.shift() ?? { status: 'completed', integrity: { state: 'verified' } };
+      return { id: 'up-1', publicUrl: 'https://pub.test/video.mp4', ...next };
     },
     abort: async () => { world.abortCalls++; },
   };
@@ -104,7 +116,7 @@ function makeUploader(world, extra = {}, file = makeFile(world.size)) {
     waitForOnline: async () => {},
     probeStorage: async () => false, // by default: "storage host unreachable" (internet down)
     baseDelayMs: 100, maxDelayMs: 10_000, maxAttempts: 4, concurrency: 3,
-    giveUpAfterMs: 1e12,
+    giveUpAfterMs: 1e12, verifyPollMs: 100, maxVerifyPollMs: 1000, verifyTimeoutMs: 1e12,
     onChange: (s) => { snapshots.push(s); if (states.at(-1) !== s.state) states.push(s.state); },
     ...extra,
   });
@@ -605,6 +617,119 @@ describe('pause, resume and cancel', () => {
     await a;
     expect(world.initiateCalls).toHaveLength(1);
     expect(world.puts).toHaveLength(5);
+  });
+});
+
+describe('completed is not the same as intact: the uploader waits for the server\'s verification', () => {
+  const pending = { status: 'completed', integrity: { state: 'pending' } };
+  const verifying = { status: 'completed', integrity: { state: 'verifying' } };
+  const verified = { status: 'completed', integrity: { state: 'verified', method: 'read-back' }, fileSha256: 'a'.repeat(64) };
+
+  it('after the last part it enters VERIFYING, polls, and only then reports COMPLETED', async () => {
+    const world = await createWorld({ size: 30 });
+    world.completeIntegrity = 'pending';
+    world.verifyScript = [pending, verifying, verified];
+    const { uploader, states } = makeUploader(world);
+    const result = await uploader.start();
+    expect(result.state).toBe(UploadState.COMPLETED);
+    expect(states).toEqual([UploadState.PREPARING, UploadState.UPLOADING, UploadState.COMPLETING, UploadState.VERIFYING, UploadState.COMPLETED]);
+    expect(world.getCalls).toBe(3);
+    expect(result.upload.integrity.state).toBe('verified');
+    expect(result.upload.fileSha256).toBe('a'.repeat(64));
+    expect(world.sleeps).toEqual([100, 150, 225]); // gentle, growing poll interval
+  });
+
+  it('is never COMPLETED while the verdict is still pending', async () => {
+    const world = await createWorld({ size: 30 });
+    world.completeIntegrity = 'pending';
+    world.verifyScript = [pending, pending];
+    const { uploader, snapshots } = makeUploader(world);
+    await uploader.start();
+    const completedSnapshots = snapshots.filter((s) => s.state === UploadState.COMPLETED);
+    expect(completedSnapshots.length).toBeGreaterThan(0);
+    expect(completedSnapshots.every((s) => s.upload.integrity.state === 'verified')).toBe(true);
+  });
+
+  it('a FAILED verification is an error (the stored copy was discarded); Resume then uploads the file again from scratch', async () => {
+    const world = await createWorld({ size: 30 });
+    world.completeIntegrity = 'pending';
+    world.verifyScript = [pending, { status: 'expired', integrity: { state: 'failed' } }];
+    const { uploader } = makeUploader(world);
+    const failed = await uploader.start();
+    expect(failed.state).toBe(UploadState.ERROR);
+    expect(failed.error).toMatch(/did not match your file, so it was discarded/);
+
+    // the server threw the old copy away: a new session starts with nothing stored
+    world.stored.clear(); world.hashes.clear(); world.status = 'uploading'; world.puts.length = 0; world.completeIntegrity = undefined;
+    const second = await uploader.start();
+    expect(second.state).toBe(UploadState.COMPLETED);
+    expect(world.puts.map((p) => p.n).sort()).toEqual([1, 2, 3]); // every part sent again
+  });
+
+  it('retries the status check through network trouble instead of failing', async () => {
+    const world = await createWorld({ size: 30 });
+    world.completeIntegrity = 'pending';
+    world.getFailures = [new ApiError(0, 'offline'), new ApiError(503, 'down')];
+    world.verifyScript = [verified];
+    const result = await makeUploader(world).uploader.start();
+    expect(result.state).toBe(UploadState.COMPLETED);
+    expect(world.getCalls).toBe(3);
+  });
+
+  it('stops waiting after verifyTimeoutMs, and says verification is still running (it is NOT claimed verified)', async () => {
+    const world = await createWorld({ size: 30 });
+    world.completeIntegrity = 'pending';
+    world.verifyScript = Array.from({ length: 50 }, () => pending);
+    const { uploader } = makeUploader(world, { verifyTimeoutMs: 1000 });
+    const result = await uploader.start();
+    expect(result.state).toBe(UploadState.COMPLETED);
+    expect(result.upload.integrity.state).toBe('pending');
+    expect(result.notice).toMatch(/still running on the server/);
+  });
+
+  it('a file that was already uploaded but is not verified yet also waits for the verdict', async () => {
+    const world = await createWorld({ size: 30, status: 'completed' });
+    world.initiateIntegrity = 'pending';
+    world.verifyScript = [pending, verified];
+    const result = await makeUploader(world).uploader.start();
+    expect(result.state).toBe(UploadState.COMPLETED);
+    expect(world.puts).toHaveLength(0);
+    expect(world.getCalls).toBe(2);
+  });
+
+  it('servers that report no integrity block (older versions) are treated as done immediately', async () => {
+    const world = await createWorld({ size: 30 });
+    const result = await makeUploader(world).uploader.start();
+    expect(result.state).toBe(UploadState.COMPLETED);
+    expect(world.getCalls).toBe(0);
+  });
+
+  it('a legacy "unverifiable" upload is accepted but not presented as verified', async () => {
+    const world = await createWorld({ size: 30 });
+    world.completeIntegrity = 'pending';
+    world.verifyScript = [{ status: 'completed', integrity: { state: 'unverifiable' } }];
+    const result = await makeUploader(world).uploader.start();
+    expect(result.state).toBe(UploadState.COMPLETED);
+    expect(result.upload.integrity.state).toBe('unverifiable');
+  });
+
+  it('pause is ignored while verifying (the file is already uploaded), and a stop request still ends the wait', async () => {
+    const world = await createWorld({ size: 30 });
+    world.completeIntegrity = 'pending';
+    world.verifyScript = Array.from({ length: 5 }, () => pending);
+    let reachedSleep;
+    const inSleep = new Promise((r) => { reachedSleep = r; });
+    let polls = 0;
+    world.sleep = (ms, signal) => new Promise((resolve) => { if (++polls === 2) reachedSleep(); signal?.addEventListener('abort', resolve, { once: true }); if (polls < 2) resolve(); });
+    const { uploader } = makeUploader(world);
+    const run = uploader.start();
+    await inSleep;
+    expect(uploader.state).toBe(UploadState.VERIFYING);
+    uploader.pause();
+    expect(uploader.state).toBe(UploadState.VERIFYING);
+    await uploader.cancel();
+    await run;
+    expect(uploader.state).toBe(UploadState.CANCELLED);
   });
 });
 
