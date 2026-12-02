@@ -3,7 +3,10 @@
 const crypto = require('crypto');
 const config = require('../config/env');
 const uploadRepository = require('../repositories/uploadRepository');
+const stagingRepository = require('../repositories/stagingRepository');
 const storage = require('./storageService');
+const capacity = require('./stagingCapacityService');
+const stagingService = require('./stagingService');
 const { AppError } = require('../utils/errors');
 const { planParts, partLength } = require('../utils/uploadMath');
 const { SOURCE_PREFIX } = require('../utils/storageLayout');
@@ -39,7 +42,7 @@ const hexToBase64 = (hex) => Buffer.from(hex, 'hex').toString('base64');
 const strictIntegrity = () => config.integrity.mode === 'storage-checksum';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function serialize(upload, live) {
+function serialize(upload, live, stagingJob) {
   const out = {
     id: upload.id,
     filename: upload.filename,
@@ -63,6 +66,11 @@ function serialize(upload, live) {
     out.integrity = { state: upload.integrityState, method: upload.integrityMethod, verifiedAt: upload.integrityVerifiedAt };
   }
   if (upload.status === 'aborted' || upload.status === 'expired') out.endReason = upload.endReason;
+  // NVMe staging is a SEPARATE lifecycle from the R2 upload status above (never mixed into `status`).
+  if (upload.status === 'completed') {
+    const staging = stagingService.serializeStaging(stagingJob ?? null, upload);
+    if (staging) out.staging = staging;
+  }
   if (live) {
     out.completedParts = live.completed;
     out.partHashes = live.hashes; // lets the client prove a resumed file is the SAME file
@@ -166,6 +174,28 @@ const REJECTIONS = {
 };
 
 /**
+ * Advisory pre-upload check: refuse a file the NVMe staging volume could not take right now, BEFORE the user spends time
+ * uploading it. (The authoritative check + reservation happens again in the worker, because free space changes.)
+ * Fails closed: if free space cannot be read, the upload is not accepted.
+ */
+async function assertStagingCapacity(sizeBytes, reservationId) {
+  let cap;
+  try {
+    cap = await capacity.checkForNewUpload(sizeBytes);
+  } catch (err) {
+    await uploadRepository.deleteReservation(reservationId).catch(() => {});
+    console.error('Staging capacity probe failed:', err.message);
+    throw new AppError(503, 'Server storage is temporarily unavailable. Please try again later.', { reason: 'staging_unavailable' });
+  }
+  if (!cap.ok) {
+    await uploadRepository.deleteReservation(reservationId).catch(() => {}); // give the quota back
+    throw new AppError(507, 'The server does not have enough storage space for this file right now. Please try again later.', {
+      reason: 'staging_capacity_insufficient',
+    });
+  }
+}
+
+/**
  * Idempotent. Same user + same file fingerprint => the same session (so a page refresh or a second tab
  * resumes instead of starting over). A finished file is returned as-is, so it is never uploaded twice.
  * Quota (slots AND bytes) is reserved atomically BEFORE anything is created in storage.
@@ -208,7 +238,8 @@ async function initiate(userId, { filename, size, contentType, fingerprint }, de
     throw new AppError(409, 'Upload session changed, please retry', { reason: 'conflict' });
   }
 
-  // outcome.kind === 'reserved': the quota is ours. Now create the multipart upload in storage.
+  // outcome.kind === 'reserved': the quota is ours. Make sure the NVMe staging volume can take the file, then create the multipart upload.
+  await assertStagingCapacity(size, id);
   let storageUploadId;
   try {
     storageUploadId = await viaStorage(() => storage.createMultipartUpload({ key: objectKey, contentType }));
@@ -243,7 +274,10 @@ async function settleInitiating(userId, upload) {
 async function getUpload(userId, id) {
   const upload = await getOwnedOrThrow(userId, id);
   if (upload.status === 'initiating') return serialize({ ...upload, status: 'uploading' }, { completed: [], hashes: {} });
-  if (upload.status !== 'uploading') return serialize(upload, { completed: [], hashes: {} });
+  if (upload.status !== 'uploading') {
+    const job = upload.status === 'completed' ? await stagingRepository.findByUploadId(upload.id) : null;
+    return serialize(upload, { completed: [], hashes: {} }, job);
+  }
   const state = await liveState(upload);
   if (!state) return serialize({ ...upload, status: 'expired' }, { completed: [], hashes: {} });
   await uploadRepository.touch(upload.id);
@@ -252,7 +286,8 @@ async function getUpload(userId, id) {
 
 async function listUploads(userId) {
   const uploads = await uploadRepository.listByUser(userId);
-  return uploads.map((u) => serialize(u));
+  const jobs = await stagingRepository.findByUploadIds(uploads.filter((u) => u.status === 'completed').map((u) => u.id));
+  return uploads.map((u) => serialize(u, undefined, jobs.get(u.id)));
 }
 
 /**
@@ -300,7 +335,7 @@ async function signParts(userId, id, parts) {
  */
 async function complete(userId, id) {
   const upload = await getOwnedOrThrow(userId, id);
-  if (upload.status === 'completed') return serialize(upload);
+  if (upload.status === 'completed') return serialize(upload, undefined, await stagingRepository.findByUploadId(id));
   if (upload.status !== 'uploading' && upload.status !== 'completing') {
     throw new AppError(409, 'This upload was cancelled or has expired. Please start again.', {
       reason: 'not_active',
@@ -311,7 +346,7 @@ async function complete(userId, id) {
   const claimed = await uploadRepository.claimForCompletion(id, config.upload.completeStaleSeconds);
   if (!claimed) {
     const fresh = await getOwnedOrThrow(userId, id);
-    if (fresh.status === 'completed') return serialize(fresh);
+    if (fresh.status === 'completed') return serialize(fresh, undefined, await stagingRepository.findByUploadId(id));
     if (fresh.status === 'completing') {
       throw new AppError(409, 'The upload is being finalized. Try again in a moment.', { reason: 'in_progress' });
     }
@@ -323,7 +358,8 @@ async function complete(userId, id) {
     const result = await finalize(claimed);
     const row = await uploadRepository.markCompleted(id, result);
     finalized = true;
-    return serialize(row ?? { ...claimed, status: 'completed' });
+    const job = row ? await stagingRepository.findByUploadId(id).catch(() => null) : null;
+    return serialize(row ?? { ...claimed, status: 'completed' }, undefined, job);
   } finally {
     if (!finalized) await uploadRepository.releaseClaim(id).catch((e) => console.error('releaseClaim failed:', e.message));
   }
@@ -420,6 +456,16 @@ async function recoverFinishedObject(upload) {
     reason: 'not_active',
     status: 'expired',
   });
+}
+
+// ------------------------------------------------------------------ staging retry
+
+/** Owner-triggered retry for NVMe staging that FAILED or is waiting for space/backoff. The R2 upload is never touched. */
+async function retryStaging(userId, id) {
+  const upload = await getOwnedOrThrow(userId, id);
+  const job = await stagingRepository.requestRetry(upload.id);
+  if (!job) throw new AppError(409, 'There is no staging job that can be retried right now', { reason: 'not_retryable' });
+  return serialize(upload, undefined, job);
 }
 
 // ------------------------------------------------------------------ abort
@@ -566,7 +612,7 @@ async function enforceByteLimits() {
 }
 
 module.exports = {
-  initiate, getUpload, listUploads, signParts, complete, abort,
+  initiate, getUpload, listUploads, signParts, complete, abort, retryStaging,
   expireStaleUploads, reapStaleInitiating, recoverStuckCompleting, enforceByteLimits,
   sanitizeFilename, inspectParts,
 };

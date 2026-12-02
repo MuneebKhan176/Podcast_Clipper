@@ -38,4 +38,9 @@ async function abort(req, res) {
   return sendSuccess(res, 200, 'Upload cancelled', { upload });
 }
 
-module.exports = { initiate, list, get, signParts, complete, abort };
+async function retryStaging(req, res) {
+  const upload = await uploadService.retryStaging(req.user.id, req.params.id);
+  return sendSuccess(res, 202, 'Staging will be retried', { upload });
+}
+
+module.exports = { initiate, list, get, signParts, complete, abort, retryStaging };

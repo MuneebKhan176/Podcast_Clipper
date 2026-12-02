@@ -25,5 +25,6 @@ router.get('/:id', controller.get);
 router.post('/:id/parts/sign', validate(signPartsSchema), controller.signParts);
 router.post('/:id/complete', controller.complete);
 router.post('/:id/abort', controller.abort);
+router.post('/:id/staging/retry', controller.retryStaging);
 
 module.exports = router;

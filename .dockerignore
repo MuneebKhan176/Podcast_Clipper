@@ -1,0 +1,6 @@
+node_modules
+frontend
+.git
+.env
+tests
+Documentation

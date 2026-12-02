@@ -129,6 +129,17 @@ async function getObjectRange({ key, start, end }) {
   return res.Body;
 }
 
+/**
+ * Streams a whole stored object (used by the NVMe staging worker). Returns { body, contentLength }: `body` is a Node
+ * Readable that is never buffered here, and `contentLength` is what storage announced (null if it did not say).
+ * Pass an AbortSignal to cancel the transfer (worker shutdown / lost lease).
+ */
+async function getObjectStream(key, { signal } = {}) {
+  const res = await client.send(new GetObjectCommand({ Bucket, Key: key }), { abortSignal: signal });
+  const length = res.ContentLength === undefined || res.ContentLength === null ? null : Number(res.ContentLength);
+  return { body: res.Body, contentLength: length };
+}
+
 /** Idempotent: deleting a key that does not exist succeeds (S3 semantics). */
 async function deleteObject(key) {
   await client.send(new DeleteObjectCommand({ Bucket, Key: key }));
@@ -143,6 +154,7 @@ async function putLifecycleRules(rules) {
 
 module.exports = {
   getObjectRange,
+  getObjectStream,
   isNoSuchKey,
   deleteObject,
   putLifecycleRules,

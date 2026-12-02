@@ -1,0 +1,36 @@
+# Backend API + NVMe staging worker. PostgreSQL is NOT defined here: point DATABASE_URL (in .env) at your existing database.
+# Secrets come from .env (never hardcode them in this file).
+#
+# Host NVMe directory (created once, see docs/NVME_STAGING.md):  ${NVME_HOST_DIR}  e.g. /mnt/nvme/podcast-clipper/staging
+# Container path (AUDIO_STAGING_ROOT in .env):                   /staging
+
+x-backend: &backend
+  build: .
+  image: podcast-clipper-backend
+  env_file: .env
+  restart: unless-stopped
+
+services:
+  api:
+    <<: *backend
+    command: ["node", "src/server.js"]
+    ports:
+      - "${PORT:-3000}:${PORT:-3000}"
+    volumes:
+      # Read-only is enough: the API only reads free space for the pre-upload capacity check.
+      - type: bind
+        source: ${NVME_HOST_DIR:?set NVME_HOST_DIR to the host NVMe staging directory}
+        target: /staging
+        read_only: true
+        bind: { create_host_path: false }   # never auto-create a missing host dir (that would silently land on the root disk)
+
+  staging-worker:
+    <<: *backend
+    command: ["node", "src/worker.js"]
+    stop_grace_period: 30s                  # lets an in-flight download be handed back to the queue on shutdown
+    # A separate service: run EXACTLY ONE (do not use --scale). Restart independently of the API.
+    volumes:
+      - type: bind
+        source: ${NVME_HOST_DIR:?set NVME_HOST_DIR to the host NVMe staging directory}
+        target: /staging
+        bind: { create_host_path: false }

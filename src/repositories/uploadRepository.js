@@ -1,6 +1,8 @@
 'use strict';
 
 const { pool, withTransaction } = require('../config/db');
+const config = require('../config/env');
+const stagingRepository = require('./stagingRepository');
 
 const COLUMNS = `id, user_id, fingerprint, original_filename, content_type, size_bytes, part_size_bytes,
   total_parts, object_key, storage_upload_id, status, etag, created_at, updated_at, completed_at,
@@ -189,15 +191,22 @@ async function releaseClaim(id, executor = pool) {
  * `integrity` is { state: 'pending' } (a read-back must still confirm the bytes) or
  * { state: 'verified', method: 'storage-checksum' } (storage itself proved every part).
  */
-async function markCompleted(id, { etag, digest, integrity = { state: 'pending' } }, executor = pool) {
+async function markCompleted(id, { etag, digest, integrity = { state: 'pending' } }, executor) {
   const verified = integrity.state === 'verified';
-  return one(await executor.query(
-    `UPDATE uploads
-        SET status = 'completed', etag = $2, part_manifest_digest = $3, completed_at = now(),
-            integrity_state = $4, integrity_method = $5,
-            integrity_verified_at = CASE WHEN $4 = 'verified' THEN now() ELSE NULL END
-      WHERE id = $1 AND status = 'completing' RETURNING ${COLUMNS}`,
-    [id, etag, digest ?? null, verified ? 'verified' : 'pending', verified ? integrity.method : null]));
+  const run = async (client) => {
+    const row = one(await client.query(
+      `UPDATE uploads
+          SET status = 'completed', etag = $2, part_manifest_digest = $3, completed_at = now(),
+              integrity_state = $4, integrity_method = $5,
+              integrity_verified_at = CASE WHEN $4 = 'verified' THEN now() ELSE NULL END
+        WHERE id = $1 AND status = 'completing' RETURNING ${COLUMNS}`,
+      [id, etag, digest ?? null, verified ? 'verified' : 'pending', verified ? integrity.method : null]));
+    // AUTOMATIC STAGING TRIGGER (strict storage-checksum mode): storage already proved every part, so "R2 verified" is
+    // recorded right here, and the staging job is created in the SAME transaction (all or nothing).
+    if (row && verified) await enqueueStaging(row, client);
+    return row;
+  };
+  return executor ? run(executor) : withTransaction(run);
 }
 
 /** Ends a live session (aborted / expired) and records why. Null if it was not in one of `from`. */
@@ -313,6 +322,13 @@ async function recoverStuckDeleting(staleSeconds, executor = pool) {
 
 // ------------------------------------------------------------------ integrity verification
 
+/** Creates the staging job for a just-verified upload (no-op when staging is not configured). Must run inside the caller's transaction. */
+async function enqueueStaging(upload, client) {
+  if (!config.staging.enabled) return false;
+  if (upload.sourceState === 'deleted') return false;
+  return stagingRepository.enqueueForUpload(upload, client);
+}
+
 /** Atomically claims completed-but-unverified uploads; SKIP LOCKED means two sweeps never verify the same one. */
 async function claimForVerification(limit, executor = pool) {
   const { rows } = await executor.query(
@@ -326,11 +342,18 @@ async function claimForVerification(limit, executor = pool) {
   return rows.map(toUpload);
 }
 
-async function markVerified(id, { method, fileSha256 }, executor = pool) {
-  return one(await executor.query(
-    `UPDATE uploads SET integrity_state = 'verified', integrity_method = $2, file_sha256 = $3,
-            integrity_verified_at = now(), integrity_last_error = NULL
-      WHERE id = $1 AND integrity_state = 'verifying' RETURNING ${COLUMNS}`, [id, method, fileSha256]));
+async function markVerified(id, { method, fileSha256 }, executor) {
+  const run = async (client) => {
+    const row = one(await client.query(
+      `UPDATE uploads SET integrity_state = 'verified', integrity_method = $2, file_sha256 = $3,
+              integrity_verified_at = now(), integrity_last_error = NULL
+        WHERE id = $1 AND integrity_state = 'verifying' RETURNING ${COLUMNS}`, [id, method, fileSha256]));
+    // AUTOMATIC STAGING TRIGGER (read-back mode): "R2 verified" and the NVMe staging job are persisted in ONE
+    // transaction, so a crash can never leave a verified upload without its job. Idempotent (UNIQUE(upload_id)).
+    if (row) await enqueueStaging(row, client);
+    return row;
+  };
+  return executor ? run(executor) : withTransaction(run);
 }
 
 /** The stored bytes do NOT match what the client attested: the copy is discarded and the quota freed. */

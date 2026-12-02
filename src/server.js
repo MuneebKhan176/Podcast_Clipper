@@ -6,10 +6,13 @@ const { pool } = require('./config/db');
 const pendingUserRepository = require('./repositories/pendingUserRepository');
 const { runMaintenance } = require('./services/uploadMaintenance');
 const { assertIntegrityModeAllowed } = require('./services/integrityService');
+const { assertStagingRoot } = require('./services/stagingService');
 
 // Refuse to start in the strict integrity mode unless storage was verified (fail closed).
 let server;
-assertIntegrityModeAllowed()
+// The API only READS free space on the NVMe volume (pre-upload capacity check), so it may mount it read-only.
+Promise.resolve(config.staging.enabled && assertStagingRoot({ writable: false })) // enabled is only ever false in NODE_ENV=test
+  .then(() => assertIntegrityModeAllowed())
   .then((info) => {
     console.log(`Upload integrity mode: ${info.mode}`);
     startHousekeeping();

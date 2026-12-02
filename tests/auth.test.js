@@ -210,12 +210,12 @@ describe('POST /api/auth/verify-email', () => {
     assert.equal((await pool.query('SELECT count(*)::int AS n FROM pending_users')).rows[0].n, 0);
   });
 
-  it('creates no wallets, accounts, or other tables (auth tables, plus upload tables)', async () => {
+  it('creates no wallets, accounts, or other tables (auth tables, plus upload and staging tables)', async () => {
     await verifiedAgent();
     const { rows } = await pool.query(
       "SELECT table_name FROM information_schema.tables WHERE table_schema='public' ORDER BY 1"
     );
-    assert.deepEqual(rows.map((r) => r.table_name), ['pending_users', 'schema_migrations', 'storage_verifications', 'upload_part_hashes', 'uploads', 'users']);
+    assert.deepEqual(rows.map((r) => r.table_name), ['pending_users', 'schema_migrations', 'staging_jobs', 'storage_verifications', 'upload_part_hashes', 'uploads', 'users']);
   });
 
   it('cannot be replayed: a second verify with the same code fails', async () => {

@@ -72,6 +72,22 @@ if (partSizeBytes < 5 * MiB && nodeEnv !== 'test') {
   throw new Error('UPLOAD_PART_SIZE_MB must be at least 5 (storage services reject smaller parts)');
 }
 
+// ---- NVMe staging (R2 -> local NVMe). The root must be the REAL host NVMe directory bind-mounted into the container;
+// there is deliberately no default, so a missing mount can never silently fall back to container-local disk.
+// Only NODE_ENV=test may leave it unset (staging is then switched off, so the pre-existing suites run unchanged).
+const path = require('path');
+const stagingRoot = process.env.AUDIO_STAGING_ROOT || undefined;
+if (stagingRoot !== undefined && (!path.isAbsolute(stagingRoot) || stagingRoot.includes('\0'))) {
+  throw new Error('AUDIO_STAGING_ROOT must be an absolute filesystem path');
+}
+if (stagingRoot === undefined && nodeEnv !== 'test') {
+  throw new Error('Missing required environment variable: AUDIO_STAGING_ROOT (absolute path of the NVMe staging directory as seen INSIDE the container)');
+}
+const stagingLeaseSeconds = toInt('AUDIO_STAGING_LEASE_SECONDS', 60);
+if (stagingLeaseSeconds < 3) throw new Error('AUDIO_STAGING_LEASE_SECONDS must be at least 3');
+const stagingMaxConcurrent = toInt('AUDIO_STAGING_MAX_CONCURRENT_JOBS', 1);
+if (stagingMaxConcurrent < 1) throw new Error('AUDIO_STAGING_MAX_CONCURRENT_JOBS must be at least 1');
+
 // One value drives both the JWT lifetime and the cookie lifetime so they cannot drift apart.
 const sessionSeconds = toInt('SESSION_HOURS', 24) * 3600;
 const rateWindowMs = toInt('RATE_LIMIT_WINDOW_MINUTES', 15) * 60 * 1000;
@@ -148,6 +164,25 @@ module.exports = Object.freeze({
     // Lifecycle safety net (configure-lifecycle script). Must comfortably exceed your longest processing job.
     safetyExpiryDays: toInt('SOURCE_SAFETY_EXPIRY_DAYS', 30),
     abortIncompleteDays: toInt('UPLOAD_ABORT_INCOMPLETE_DAYS', 2),
+  },
+  staging: {
+    enabled: stagingRoot !== undefined,
+    root: stagingRoot ? path.resolve(stagingRoot) : undefined,
+    safetyMarginBytes: toInt('AUDIO_STAGING_SAFETY_MARGIN_BYTES', 1024 * MiB), // never fill the disk below this
+    maxConcurrentJobs: stagingMaxConcurrent,
+    leaseSeconds: stagingLeaseSeconds, // a worker that stops heartbeating loses its job after this long
+    heartbeatSeconds: Math.max(1, Math.floor(stagingLeaseSeconds / 3)),
+    maxAttempts: toInt('AUDIO_STAGING_MAX_ATTEMPTS', 5), // download attempts before a job is FAILED
+    retryBaseSeconds: toInt('AUDIO_STAGING_RETRY_BASE_SECONDS', 30), // exponential backoff base
+    retryMaxBackoffSeconds: toInt('AUDIO_STAGING_RETRY_MAX_BACKOFF_SECONDS', 3600),
+    spaceRetrySeconds: toInt('AUDIO_STAGING_SPACE_RETRY_SECONDS', 60), // re-check disk space for REJECTED jobs
+    pollIntervalSeconds: toInt('AUDIO_STAGING_POLL_INTERVAL_SECONDS', 5),
+    maintenanceIntervalSeconds: toInt('AUDIO_STAGING_MAINTENANCE_INTERVAL_SECONDS', 60),
+    backfill: toBool('AUDIO_STAGING_BACKFILL', true), // enqueue verified uploads that pre-date this feature
+    // The directory must contain a `.staging-root` marker file created ON the NVMe volume by the operator. If the NVMe
+    // is not mounted, the (empty) mount-point directory on the root disk has no marker, so startup fails instead of
+    // quietly staging onto the wrong disk. Defaults to on everywhere except NODE_ENV=test.
+    requireMarker: toBool('AUDIO_STAGING_REQUIRE_MARKER', nodeEnv !== 'test'),
   },
   rateLimit: {
     windowMs: rateWindowMs,
